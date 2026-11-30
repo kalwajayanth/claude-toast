@@ -102,6 +102,14 @@ $cases = @(
        What = 'screen stays locked past lockedTimeoutSeconds (1 s here) -> question goes to the terminal; pops up again on unlock'
        Clicks = @('lock', 'awayunlock'); MaxReshowMs = 600
        ExpectLog = '(?s)AWAY \| screen locked.*RESULT \| locked.*RESHOWN \| screen unlocked - the prompt is waiting in the terminal.*SHOWN \| [^|]*\| Which database' }
+    @{ Id = '21'; File = '08-stop.json';                 Event = 'stop';         Config = 'display';     Expect = 'SHOWN'
+       What = 'Claude finishes while the screen is locked -> lasts 10 s on the lock screen, pops up again on unlock (and stays)'
+       LockedAtStart = $true; Clicks = @('expires-within 11', 'awayunlock', 'expires-after 3600'); MaxReshowMs = 600
+       ExpectLog = '(?s)LOCKSCREEN \| screen locked - this toast is removed after 10 s.*AWAY \| screen locked - this toast pops up again.*RESHOWN \| screen unlocked - "Response ready".*SHOWN \| [^|]*\| Claude finished' }
+    @{ Id = '22'; File = '05-permission-prompt.json';    Event = 'notification'; Config = 'display';     Expect = 'SHOWN'
+       What = 'permission notice while the screen is locked -> lasts 10 s on the lock screen, pops up again on unlock (and stays)'
+       LockedAtStart = $true; Clicks = @('expires-within 11', 'awayunlock', 'expires-after 3600'); MaxReshowMs = 600
+       ExpectLog = '(?s)LOCKSCREEN \|.*AWAY \| screen locked - this toast pops up again.*RESHOWN \| screen unlocked - the toast pops up again.*SHOWN \| [^|]*\| Claude needs your permission' }
 )
 if ($Only) { $cases = @($cases | Where-Object { $_.Id -like "$Only*" }) }
 
@@ -139,6 +147,21 @@ function Send-Click([string]$sessionId, [string]$spec) {
     $action = $parts[0]; $q = $parts[1]; $o = if ($parts.Count -gt 2) { $parts[2] } else { '' }
     $sessionFile = Join-Path $stateDir "$sessionId.session.json"
     $eventsDir   = Join-Path $stateDir "$sessionId.events"
+    if ($action -like 'expires-*') {
+        # The chat's toast in Windows' notification list: does it expire within / after $q seconds?
+        $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        $aumid = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        $toast = $null
+        for ($i = 0; $i -lt 50 -and -not $toast; $i++) {
+            $toast = @([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($aumid) | Where-Object { $_.Group -eq "ct-$sessionId" }) | Select-Object -Last 1
+            if (-not $toast) { Start-Sleep -Milliseconds 100 }
+        }
+        if (-not $toast) { throw 'no toast of this chat in the notification list' }
+        $left = if ($toast.ExpirationTime) { ([DateTimeOffset]$toast.ExpirationTime - [DateTimeOffset]::Now).TotalSeconds } else { [double]::MaxValue }
+        if ($action -eq 'expires-within' -and $left -gt [double]$q) { throw ('toast shown while locked expires in {0:N0} s, expected <= {1} s' -f $left, $q) }
+        if ($action -eq 'expires-after'  -and $left -lt [double]$q) { throw ('toast shown after unlock expires in {0:N0} s, expected >= {1} s' -f $left, $q) }
+        return
+    }
     if ($action -eq 'awayunlock') {
         # The hook gave up while "locked": it must have ended (Claude Code waits for its output to
         # close) and left the prompt to the hidden unlock watcher.
@@ -200,6 +223,7 @@ foreach ($case in $cases) {
     $activityStart = Get-FileLength $activity
     $errorStart    = Get-FileLength $errorLog
     $script:ReshowMs = -1
+    if ($case.LockedAtStart) { [System.IO.File]::WriteAllText($fakeLock, 'x') }
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $run   = Start-Notify $case.Event $bytes $case.Config
     $script:CurrentRun = $run
@@ -250,7 +274,8 @@ foreach ($case in $cases) {
     } else {
         $outcome = if ($did -cmatch '\] SHOWN \|') { 'SHOWN' } elseif ($did -cmatch '\] SKIPPED \|') { 'SKIPPED' } elseif ($errors) { 'ERROR' } else { 'NOTHING' }
         if ($stdout) { $problems += "wrote to stdout: $($stdout.Trim())" }
-        if ($watch.ElapsedMilliseconds -gt 5000) { $problems += "slow: $($watch.ElapsedMilliseconds) ms" }
+        # Cases with clicks spend time in the clicks themselves (e.g. waiting to unlock).
+        if (-not $case.Clicks -and $watch.ElapsedMilliseconds -gt 5000) { $problems += "slow: $($watch.ElapsedMilliseconds) ms" }
         if ($outcome -ne $case.Expect) { $problems += "expected $($case.Expect), got $outcome" }
     }
     if ($case.Expect -ne 'ERROR' -and $errors) { $problems += "error.log: $errors" }
@@ -266,7 +291,7 @@ foreach ($case in $cases) {
     Write-Host ('       {0}' -f $case.What)
     if ($case.MaxReshowMs -and $script:ReshowMs -ge 0) { Write-Host "       re-pop after unlock: $($script:ReshowMs) ms" }
     foreach ($line in ($did -split "`r?`n")) {
-        if ($line -match '\] (SHOWN|SKIPPED|RESULT|CLICK|STALE|TERMINAL|CLEARED|RESHOWN|MOVED|AWAY) \| (.*)$') {
+        if ($line -match '\] (SHOWN|SKIPPED|RESULT|CLICK|STALE|TERMINAL|CLEARED|RESHOWN|MOVED|AWAY|LOCKSCREEN) \| (.*)$') {
             $kind = $Matches[1]; $rest = $Matches[2]
             if ($kind -eq 'SHOWN') {
                 $f = $rest -split ' \| '

@@ -72,6 +72,9 @@ old (`dedupeSeconds`).
   terminal so Claude isn't held up by a toast you can't see — and the moment you unlock, it pops
   up again as a "while you were away" toast with **Show terminal** (answer it there). As soon as
   you switch to that chat's terminal tab, the prompt moves to the terminal by itself.
+  Every toast that arrives while you're locked only lasts 10 s on the lock screen
+  (`lockScreenSeconds`, `0` = keep it) and pops up again the moment you unlock — "Response
+  ready" and notices included (replying in that chat first cancels it).
 * **Several questions** — one toast per question; the next slides in after you answer. When all
   are answered, Claude Code gets the answers and the terminal question never appears.
   **Terminal** on any of them sends the whole set to the terminal (Claude Code takes the answers
@@ -189,6 +192,8 @@ config (with `skipWhenWatching` off); your `config.json` is not used.
 | `18` screen locked while waiting | toast shown again within 0.6 s of unlocking, then answered |
 | `19` you switch to the chat | question handed to the terminal at once |
 | `20` locked too long | after `lockedTimeoutSeconds` (1 s here) the question goes to the terminal, the hook ends at once, and a "while you were away" toast pops up on unlock |
+| `21` finished while locked | "Response ready" expires within 10 s on the lock screen, pops up again within 0.6 s of unlocking and then stays |
+| `22` permission notice while locked | same for the notify-only permission toast |
 
 Options: `-Only 09` runs one case, `-DelaySeconds 0` skips the pauses between cases.
 
@@ -226,6 +231,7 @@ scripts.
 ```json
 {
   "dedupeSeconds": 60,
+  "lockScreenSeconds": 10,
   "interactive": { "enabled": true, "timeoutSeconds": 60, "lockedTimeoutSeconds": 30, "skipWhenWatching": true },
   "debug": false,
   "sounds": {
@@ -242,6 +248,8 @@ scripts.
   before handing the prompt to the terminal (`lockedTimeoutSeconds`, default 30, `0` = no
   separate limit) — it pops up again when you unlock; skip toasts for the chat you're looking
   at. Re-run `install.ps1` after changing `timeoutSeconds`.
+* **lockScreenSeconds** — a toast that arrives while the screen is locked is removed after this
+  many seconds (default 10, `0` = keep it); it pops up again when you unlock.
 * **sounds** — any `ms-winsoundevent:` value (`Notification.Default`, `.IM`, `.Mail`, `.Reminder`,
   `.SMS`), or `"silent"`. Questions, permissions and "Response ready" each sound different.
 * **debug** — `true` logs every toast, click and result to `logs\activity.log`

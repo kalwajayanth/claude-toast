@@ -1,5 +1,6 @@
 {
   "dedupeSeconds": 60,
+  "lockScreenSeconds": 10,
   "interactive": {
     "enabled": true,
     "timeoutSeconds": 60,

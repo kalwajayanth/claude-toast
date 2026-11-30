@@ -334,6 +334,12 @@ function Send-ToastXml([string]$xml, [string]$tag, [string]$group, $data) {
     $toast.Group = $group
     if ($tag) { $toast.Tag = $tag }
     if ($data) { $toast.Data = $data }
+    # Shown while the screen is locked: only lasts lockScreenSeconds (it pops up again on unlock).
+    $lockSeconds = [double](Get-ConfigValue 'lockScreenSeconds' 10)
+    if ($lockSeconds -gt 0 -and (Test-ScreenLocked)) {
+        $toast.ExpirationTime = [DateTimeOffset]::Now.AddSeconds($lockSeconds)
+        Write-ActivityLog ('LOCKSCREEN | screen locked - this toast is removed after {0} s' -f $lockSeconds)
+    }
     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($script:AppId).Show($toast)
 }
 
@@ -386,6 +392,13 @@ function Show-InfoToast($ctx, [string]$body, $blocks, [string]$attribution, [str
     $focusUri = Get-ActionUri 'focus' $ctx 0 -1
     $buttons = @((Get-ButtonXml 'Show terminal' $focusUri), (Get-DismissButtonXml))
     Show-ActionToast $ctx $body $blocks $attribution $buttons $kind $tag $false $null '' $focusUri
+    # Windows never pops up toasts on the lock screen, and there this one only lasts
+    # lockScreenSeconds: pop it up again (same tag, so it replaces itself) the moment you unlock.
+    if ($tag -ne 'away' -and (Test-ScreenLocked)) {
+        $ctx.AwayToast = @{ Body = $body; Blocks = $blocks; Attribution = $attribution; Kind = $kind; Tag = $tag }
+        try { Start-UnlockWatch $ctx } catch { Write-ErrorLog ('unlock watcher failed: ' + (Format-ErrorRecord $_)) }
+        Write-ActivityLog 'AWAY | screen locked - this toast pops up again when you unlock'
+    }
 }
 
 # Optional phone push via ntfy (https://ntfy.sh). Off unless config.json says otherwise.
@@ -688,6 +701,7 @@ function Start-UnlockWatch($ctx) {
         id = [guid]::NewGuid().ToString('N'); sessionId = $ctx.SafeId; chatName = $ctx.ChatName
         terminalPid = $ctx.TerminalPid; body = $away.Body; blocks = @($blocks)
         attribution = $away.Attribution; kind = $away.Kind
+        tag = $(if ($away.Tag) { [string]$away.Tag } else { 'away' })
         until = [DateTime]::UtcNow.AddMinutes(60).ToString('o')
     })
     $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
@@ -722,8 +736,11 @@ function Invoke-UnlockWatch([string]$safeId) {
     $ctx = New-ToastContext ([pscustomobject]@{ session_id = $safeId }) ([string]$away.chatName)
     $ctx.TerminalPid = [int]$away.terminalPid
     $blocks = foreach ($block in @($away.blocks)) { if ($block) { New-Block ([string]$block.Heading) @($block.Lines) ([string]$block.Caption) } }
-    Write-ActivityLog 'RESHOWN | screen unlocked - the prompt is waiting in the terminal'
-    Show-InfoToast $ctx ([string]$away.body) @($blocks) ([string]$away.attribution) ([string]$away.kind) 'away'
+    $tag = if ($away.tag) { [string]$away.tag } else { 'away' }
+    if ($away.kind -eq 'ready') { Write-ActivityLog 'RESHOWN | screen unlocked - "Response ready" pops up again' }
+    elseif ($tag -ne 'away') { Write-ActivityLog 'RESHOWN | screen unlocked - the toast pops up again' }
+    else { Write-ActivityLog 'RESHOWN | screen unlocked - the prompt is waiting in the terminal' }
+    Show-InfoToast $ctx ([string]$away.body) @($blocks) ([string]$away.attribution) ([string]$away.kind) $tag
 }
 
 # ------------------------------------------------------------------ questions (PreToolUse: AskUserQuestion)
