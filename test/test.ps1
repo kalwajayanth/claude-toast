@@ -40,6 +40,7 @@ $configs = @{
     timeout     = '{ "interactive": { "enabled": true, "timeoutSeconds": 3, "skipWhenWatching": false } }'
     watching    = '{ "interactive": { "enabled": true, "timeoutSeconds": 30, "skipWhenWatching": true } }'
     locked      = '{ "interactive": { "enabled": true, "timeoutSeconds": 30, "lockedTimeoutSeconds": 1, "skipWhenWatching": false } }'
+    lockfast    = '{ "lockScreenSeconds": 2, "interactive": { "enabled": false, "skipWhenWatching": false } }'
 }
 foreach ($k in $configs.Keys) { [System.IO.File]::WriteAllText((Join-Path $cfgDir "$k.json"), $configs[$k], $utf8) }
 # Files that make notify.ps1 believe the screen is locked / you are looking at the chat (tests only).
@@ -110,13 +111,20 @@ $cases = @(
        What = 'permission notice while the screen is locked -> lasts 10 s on the lock screen, pops up again on unlock (and stays)'
        LockedAtStart = $true; Clicks = @('expires-within 11', 'awayunlock', 'expires-after 3600'); MaxReshowMs = 600
        ExpectLog = '(?s)LOCKSCREEN \|.*AWAY \| screen locked - this toast pops up again.*RESHOWN \| screen unlocked - the toast pops up again.*SHOWN \| [^|]*\| Claude needs your permission' }
+    @{ Id = '23'; File = '08-stop.json';                 Event = 'stop';         Config = 'lockfast';    Expect = 'SHOWN'
+       What = '"Response ready" already up when you lock -> leaves the lock screen after lockScreenSeconds (2 s here), pops up again on unlock'
+       FreshLockWatch = $true; Clicks = @('settle', 'lockonly', 'gone 8', 'awayunlock', 'expires-after 3600'); MaxReshowMs = 600
+       ExpectLog = '(?s)LOCKSCREEN \| screen locked for 2 s - removed 1 toast.*RESHOWN \| screen unlocked - the toast pops up again.*\] SHOWN \|' }
 )
 if ($Only) { $cases = @($cases | Where-Object { $_.Id -like "$Only*" }) }
 
 function Get-FileLength([string]$path) { if (Test-Path -LiteralPath $path) { (Get-Item -LiteralPath $path).Length } else { 0 } }
 function Get-NewText([string]$path, [long]$from) {
     if (-not (Test-Path -LiteralPath $path)) { return '' }
-    $bytes = [System.IO.File]::ReadAllBytes($path)
+    # Shared read: hooks and watchers may be writing to the log right now.
+    $share  = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+    $stream = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+    try { $bytes = New-Object byte[] $stream.Length; $read = $stream.Read($bytes, 0, $bytes.Length); if ($read -lt $bytes.Length) { $bytes = $bytes[0..($read - 1)] } } finally { $stream.Dispose() }
     if ($bytes.Length -le $from) { return '' }
     return $utf8.GetString($bytes, [int]$from, [int]($bytes.Length - $from)).Trim()
 }
@@ -147,6 +155,19 @@ function Send-Click([string]$sessionId, [string]$spec) {
     $action = $parts[0]; $q = $parts[1]; $o = if ($parts.Count -gt 2) { $parts[2] } else { '' }
     $sessionFile = Join-Path $stateDir "$sessionId.session.json"
     $eventsDir   = Join-Path $stateDir "$sessionId.events"
+    if ($action -eq 'settle')   { Start-Sleep -Milliseconds 2500; return }      # toast up, lock watcher started
+    if ($action -eq 'lockonly') { [System.IO.File]::WriteAllText($fakeLock, 'x'); return }
+    if ($action -eq 'gone') {
+        # The chat's toasts must leave the notification list (= the lock screen) within $q seconds.
+        $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        $aumid = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while (@([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($aumid) | Where-Object { $_.Group -eq "ct-$sessionId" }).Count) {
+            if ($sw.Elapsed.TotalSeconds -gt [double]$q) { throw "toast still on the lock screen after $q s" }
+            Start-Sleep -Milliseconds 100
+        }
+        return
+    }
     if ($action -like 'expires-*') {
         # The chat's toast in Windows' notification list: does it expire within / after $q seconds?
         $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
@@ -165,9 +186,9 @@ function Send-Click([string]$sessionId, [string]$spec) {
     if ($action -eq 'awayunlock') {
         # The hook gave up while "locked": it must have ended (Claude Code waits for its output to
         # close) and left the prompt to the hidden unlock watcher.
-        $awayFile = Join-Path $stateDir "$sessionId.away.json"
-        for ($i = 0; $i -lt 50 -and -not (Test-Path -LiteralPath $awayFile); $i++) { Start-Sleep -Milliseconds 100 }
-        if (-not (Test-Path -LiteralPath $awayFile)) { throw 'no hand-over to the unlock watcher (no away.json)' }
+        $awayGlob = Join-Path $stateDir "$sessionId.away*.json"
+        for ($i = 0; $i -lt 50 -and -not (Test-Path -Path $awayGlob); $i++) { Start-Sleep -Milliseconds 100 }
+        if (-not (Test-Path -Path $awayGlob)) { throw 'no hand-over to the unlock watcher (no away*.json)' }
         if (-not $script:CurrentRun.Out.Wait(5000)) { throw 'hook output still open after giving up - Claude Code would keep waiting' }
         Start-Sleep -Milliseconds 1500          # let the hidden watcher start up
         $action = 'unlock'
@@ -223,6 +244,11 @@ foreach ($case in $cases) {
     $activityStart = Get-FileLength $activity
     $errorStart    = Get-FileLength $errorLog
     $script:ReshowMs = -1
+    if ($case.FreshLockWatch) {
+        # One lock watcher at a time: let the previous case's watcher (its own config) quit first.
+        $m = $null
+        for ($i = 0; $i -lt 100 -and [System.Threading.Mutex]::TryOpenExisting('Local\claude-toast-lockwatch-test', [ref]$m); $i++) { $m.Dispose(); Start-Sleep -Milliseconds 100 }
+    }
     if ($case.LockedAtStart) { [System.IO.File]::WriteAllText($fakeLock, 'x') }
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $run   = Start-Notify $case.Event $bytes $case.Config

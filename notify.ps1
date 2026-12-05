@@ -10,8 +10,10 @@
     -Event stop           Stop                                   one "Response ready" toast per reply
     -Event prompt         UserPromptSubmit                       you replied: clear that chat's toasts
     -Event setup          SessionStart (plugin only)             registers the button link handler
-    -Event unlock         (started by notify.ps1 itself)         a prompt gave up while the screen was
-                          -Session <id>                          locked: pop it up again once you unlock
+    -Event unlock         (started by notify.ps1 itself)         a toast was hidden while the screen was
+                          -Session <id> -Tag <tag>               locked: pop it up again once you unlock
+    -Event lockwatch      (started by notify.ps1 itself)         while toasts are up: takes them off the
+                                                                 lock screen lockScreenSeconds after you lock
 
   -DataDir: where config.json, logs\ and state\ live. The plugin passes ${CLAUDE_PLUGIN_DATA}
   (kept across plugin updates); a manual install (install.ps1) leaves it empty = this folder.
@@ -24,7 +26,7 @@
       looking at that chat's terminal tab; on timeout, "Terminal" or any error they return
       nothing and Claude Code shows its normal terminal prompt.
 #>
-param([string]$Event = 'notification', [string]$DataDir, [string]$Session)
+param([string]$Event = 'notification', [string]$DataDir, [string]$Session, [string]$Tag)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
@@ -33,8 +35,9 @@ $VerbosePreference     = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 
 $script:Root     = $PSScriptRoot
-$script:DataDir  = if ($DataDir) { $DataDir.TrimEnd('\', '/') } else { $PSScriptRoot }
+# PluginMode first: $script:DataDir IS the -DataDir parameter (same script-scope variable).
 $script:PluginMode = [bool]$DataDir
+$script:DataDir  = if ($DataDir) { $DataDir.TrimEnd('\', '/') } else { $PSScriptRoot }
 $script:LogDir   = Join-Path $script:DataDir 'logs'
 $script:StateDir = Join-Path $script:DataDir 'state'
 # Windows PowerShell's own AppUserModelID: lets us show toasts without registering an app.
@@ -55,7 +58,15 @@ function Write-LogLine([string]$file, [string]$message) {
             Move-Item -LiteralPath $path -Destination "$path.old" -Force
         }
         $line = '{0} [{1}] {2}{3}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff'), $Event, $message, [Environment]::NewLine
-        [System.IO.File]::AppendAllText($path, $line, $script:Utf8)
+        $bytes = $script:Utf8.GetBytes($line)
+        # Several hooks and watchers write at once: share the file, and retry instead of dropping the line.
+        for ($try = 0; $try -lt 20; $try++) {
+            try {
+                $stream = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+                try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+                return
+            } catch [System.IO.IOException] { Start-Sleep -Milliseconds 10 }
+        }
     } catch { }
 }
 
@@ -336,11 +347,16 @@ function Send-ToastXml([string]$xml, [string]$tag, [string]$group, $data) {
     if ($data) { $toast.Data = $data }
     # Shown while the screen is locked: only lasts lockScreenSeconds (it pops up again on unlock).
     $lockSeconds = [double](Get-ConfigValue 'lockScreenSeconds' 10)
-    if ($lockSeconds -gt 0 -and (Test-ScreenLocked)) {
+    $locked = ($lockSeconds -gt 0) -and (Test-ScreenLocked)
+    if ($locked) {
         $toast.ExpirationTime = [DateTimeOffset]::Now.AddSeconds($lockSeconds)
         Write-ActivityLog ('LOCKSCREEN | screen locked - this toast is removed after {0} s' -f $lockSeconds)
     }
     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($script:AppId).Show($toast)
+    # Up on screen now: if you lock while it's still there, take it off the lock screen in time.
+    if ($lockSeconds -gt 0 -and -not $locked) {
+        try { Start-LockWatch } catch { Write-ErrorLog ('lock watcher failed: ' + (Format-ErrorRecord $_)) }
+    }
 }
 
 function Remove-Toast([string]$tag, [string]$group) {
@@ -685,11 +701,30 @@ function Stop-ToastWait($ctx, [string]$outcome, [string]$detail) {
     }
 }
 
-# ------------------------------------------------------------------ gave up while locked: pop up again on unlock
-# state\<session>.away.json holds the toast to show; a hidden "notify.ps1 -Event unlock" waits for
-# you to unlock and shows it. Deleting the file (you replied, or a new prompt came) cancels it.
+# ------------------------------------------------------------------ hidden while locked: pop up again on unlock
+# state\<session>.away[-<tag>].json holds a toast to show; a hidden "notify.ps1 -Event unlock" waits
+# for you to unlock and shows it. One file per toast tag, so a chat's "Response ready" and its
+# permission notice don't replace each other. Deleting the file (you replied, or a newer prompt
+# came) cancels it.
 
-function Get-AwayPath([string]$safeId) { return (Join-Path $script:StateDir ($safeId + '.away.json')) }
+function Get-AwayPath([string]$safeId, [string]$tag = 'away') {
+    $suffix = if (-not $tag -or $tag -eq 'away') { '.away.json' } else { '.away-' + ($tag -replace '[^A-Za-z0-9_-]', '_') + '.json' }
+    return (Join-Path $script:StateDir ($safeId + $suffix))
+}
+
+function Start-UnlockWatcher([string]$safeId, [string]$tag, $record) {
+    $record['id'] = [guid]::NewGuid().ToString('N')
+    $record['sessionId'] = $safeId
+    $record['tag'] = $tag
+    $record['until'] = [DateTime]::UtcNow.AddMinutes(60).ToString('o')
+    Write-JsonFile (Get-AwayPath $safeId $tag) $record
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                   '-File', ('"{0}"' -f (Join-Path $script:Root 'notify.ps1')), '-Event', 'unlock', '-Session', $safeId, '-Tag', $tag)
+    if ($script:PluginMode) { $arguments += @('-DataDir', ('"{0}"' -f $script:DataDir)) }
+    # Start-Process (ShellExecute): own process, inherits no handles, so this hook still ends right away.
+    Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+        -ArgumentList $arguments -WindowStyle Hidden
+}
 
 function Start-UnlockWatch($ctx) {
     $away = $ctx.AwayToast
@@ -697,19 +732,11 @@ function Start-UnlockWatch($ctx) {
         if ($null -eq $block) { continue }
         [ordered]@{ Heading = [string]$block.Heading; Lines = @($block.Lines); Caption = [string]$block.Caption }
     }
-    Write-JsonFile (Get-AwayPath $ctx.SafeId) ([ordered]@{
-        id = [guid]::NewGuid().ToString('N'); sessionId = $ctx.SafeId; chatName = $ctx.ChatName
-        terminalPid = $ctx.TerminalPid; body = $away.Body; blocks = @($blocks)
+    $tag = if ($away.Tag) { [string]$away.Tag } else { 'away' }
+    Start-UnlockWatcher $ctx.SafeId $tag ([ordered]@{
+        chatName = $ctx.ChatName; terminalPid = $ctx.TerminalPid; body = $away.Body; blocks = @($blocks)
         attribution = $away.Attribution; kind = $away.Kind
-        tag = $(if ($away.Tag) { [string]$away.Tag } else { 'away' })
-        until = [DateTime]::UtcNow.AddMinutes(60).ToString('o')
     })
-    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-                   '-File', ('"{0}"' -f (Join-Path $script:Root 'notify.ps1')), '-Event', 'unlock', '-Session', $ctx.SafeId)
-    if ($script:PluginMode) { $arguments += @('-DataDir', ('"{0}"' -f $script:DataDir)) }
-    # Start-Process (ShellExecute): own process, inherits no handles, so this hook still ends right away.
-    Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
-        -ArgumentList $arguments -WindowStyle Hidden
 }
 
 function Read-AwayFile([string]$path) {
@@ -717,9 +744,9 @@ function Read-AwayFile([string]$path) {
     try { return ([System.IO.File]::ReadAllText($path, $script:Utf8) | ConvertFrom-Json) } catch { return 'busy' }
 }
 
-function Invoke-UnlockWatch([string]$safeId) {
+function Invoke-UnlockWatch([string]$safeId, [string]$tag) {
     $safeId = Get-SafeId $safeId
-    $path = Get-AwayPath $safeId
+    $path = Get-AwayPath $safeId $tag
     $away = Read-AwayFile $path
     if ($null -eq $away -or $away -eq 'busy') { return }
     $until = [DateTime]::Parse([string]$away.until, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
@@ -732,15 +759,107 @@ function Invoke-UnlockWatch([string]$safeId) {
         if ([DateTime]::UtcNow -gt $until) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue; Write-ActivityLog 'AWAY | still locked after 60 min - gave up'; return }
     }
     Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-    if (Test-WatchingChat ([string]$away.chatName)) { Write-ActivityLog 'AWAY | unlocked onto this chat - the terminal shows the prompt'; return }
+    if (Test-WatchingChat ([string]$away.chatName)) { Write-ActivityLog 'AWAY | unlocked onto this chat - nothing to pop up'; return }
+    $tag = if ($away.tag) { [string]$away.tag } else { 'away' }
+    if ($away.xml) {
+        # A toast that was already up when you locked: the very same toast again.
+        Write-ActivityLog 'RESHOWN | screen unlocked - the toast pops up again'
+        Send-ToastXml ([string]$away.xml) $tag (Get-SessionGroup $safeId) $null
+        Write-ActivityLog ('SHOWN | {0} | same toast as before you locked |  | tag: {1} | buttons: unchanged' -f $away.chatName, $tag)
+        return
+    }
     $ctx = New-ToastContext ([pscustomobject]@{ session_id = $safeId }) ([string]$away.chatName)
     $ctx.TerminalPid = [int]$away.terminalPid
     $blocks = foreach ($block in @($away.blocks)) { if ($block) { New-Block ([string]$block.Heading) @($block.Lines) ([string]$block.Caption) } }
-    $tag = if ($away.tag) { [string]$away.tag } else { 'away' }
     if ($away.kind -eq 'ready') { Write-ActivityLog 'RESHOWN | screen unlocked - "Response ready" pops up again' }
     elseif ($tag -ne 'away') { Write-ActivityLog 'RESHOWN | screen unlocked - the toast pops up again' }
     else { Write-ActivityLog 'RESHOWN | screen unlocked - the prompt is waiting in the terminal' }
     Show-InfoToast $ctx ([string]$away.body) @($blocks) ([string]$away.attribution) ([string]$away.kind) $tag
+}
+
+# ------------------------------------------------------------------ toasts already up when you lock
+# While any claude-toast toast is up, one hidden "notify.ps1 -Event lockwatch" runs (a mutex keeps it
+# to one). When you lock, it notes the toasts on screen; lockScreenSeconds later it takes them off
+# the lock screen and hands each to an unlock watcher, which shows the same toast again on unlock.
+# Toasts that arrive while locked expire by themselves (Send-ToastXml). A question or permission
+# still waiting for a click is only removed: its waiting hook shows it again on unlock.
+
+function Get-LockWatchMutexName {
+    if ($env:CLAUDE_TOAST_FAKE_LOCK) { return 'Local\claude-toast-lockwatch-test' }   # tests: own watcher
+    return 'Local\claude-toast-lockwatch'
+}
+
+function Start-LockWatch {
+    $mutex = $null
+    if ([System.Threading.Mutex]::TryOpenExisting((Get-LockWatchMutexName), [ref]$mutex)) { $mutex.Dispose(); return }   # already running
+    $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                   '-File', ('"{0}"' -f (Join-Path $script:Root 'notify.ps1')), '-Event', 'lockwatch')
+    if ($script:PluginMode) { $arguments += @('-DataDir', ('"{0}"' -f $script:DataDir)) }
+    Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+        -ArgumentList $arguments -WindowStyle Hidden
+}
+
+# claude-toast's toasts in the notification list (tests only touch their own test chats).
+function Get-OurToasts {
+    Initialize-WinRT
+    $toasts = @([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($script:AppId) | Where-Object { $_.Group -like 'ct-*' })
+    if ($env:CLAUDE_TOAST_FAKE_LOCK) { $toasts = @($toasts | Where-Object { $_.Group -like 'ct-test-*' }) }
+    return $toasts
+}
+
+function Hide-LockedToasts($snapshot, [double]$lockSeconds) {
+    $history = [Windows.UI.Notifications.ToastNotificationManager]::History
+    $current = @(Get-OurToasts)
+    $removed = 0
+    foreach ($seen in $snapshot) {
+        $toast = $current | Where-Object { $_.Group -eq $seen.Group -and $_.Tag -eq $seen.Tag } | Select-Object -First 1
+        if (-not $toast -or $toast.Content.GetXml() -ne $seen.Xml) { continue }   # clicked, or replaced by a newer one
+        $history.Remove($seen.Tag, $seen.Group, $script:AppId)
+        $removed++
+        if ($seen.Tag -match '^(q\d+|p)-') { continue }    # still waiting for a click: its hook re-shows it
+        $safeId = $seen.Group.Substring(3)
+        $chatName = ''
+        try { $chatName = [string]([System.IO.File]::ReadAllText((Join-Path $script:StateDir ($safeId + '.focus.json')), $script:Utf8) | ConvertFrom-Json).chatName } catch { }
+        Start-UnlockWatcher $safeId $seen.Tag ([ordered]@{ chatName = $chatName; xml = $seen.Xml })
+    }
+    Write-ActivityLog ('LOCKSCREEN | screen locked for {0} s - removed {1} toast(s); they pop up again when you unlock' -f $lockSeconds, $removed)
+}
+
+function Invoke-LockWatch {
+    $lockSeconds = [double](Get-ConfigValue 'lockScreenSeconds' 10)
+    if ($lockSeconds -le 0) { return }
+    $created = $false
+    $mutex = New-Object System.Threading.Mutex($true, (Get-LockWatchMutexName), [ref]$created)
+    if (-not $created) { $mutex.Dispose(); return }     # another lock watcher is running
+    try {
+        Write-ActivityLog 'LOCKWATCH | started'
+        $until = [DateTime]::UtcNow.AddHours(12)
+        $lockedSince = $null; $snapshot = @(); $lastLook = [DateTime]::UtcNow
+        while ([DateTime]::UtcNow -lt $until) {
+            Start-Sleep -Milliseconds 500
+            $now = [DateTime]::UtcNow
+            if (Test-ScreenLocked) {
+                if ($null -eq $lockedSince) {
+                    $lockedSince = $now
+                    $snapshot = @(Get-OurToasts | ForEach-Object { [pscustomobject]@{ Group = $_.Group; Tag = $_.Tag; Xml = $_.Content.GetXml() } })
+                } elseif ($snapshot.Count -gt 0 -and ($now - $lockedSince).TotalSeconds -ge $lockSeconds) {
+                    Hide-LockedToasts $snapshot $lockSeconds
+                    $snapshot = @()
+                }
+                continue
+            }
+            $lockedSince = $null; $snapshot = @()
+            # Nothing of ours left on screen: stop (the next toast starts a new watcher).
+            if (($now - $lastLook).TotalSeconds -ge 5) {
+                $lastLook = $now
+                if (@(Get-OurToasts).Count -eq 0) { break }
+            }
+        }
+    } finally {
+        Write-ActivityLog 'LOCKWATCH | stopped'
+        try { $mutex.ReleaseMutex() } catch { }
+        $mutex.Dispose()
+    }
 }
 
 # ------------------------------------------------------------------ questions (PreToolUse: AskUserQuestion)
@@ -1057,7 +1176,8 @@ function Invoke-StopEvent($payload) {
 # UserPromptSubmit: you replied in this chat, so its toasts are out of date.
 function Invoke-PromptEvent($payload) {
     $safe = Get-SafeId ([string]$payload.session_id)
-    Remove-Item -LiteralPath (Get-AwayPath $safe) -Force -ErrorAction SilentlyContinue   # stops a waiting unlock watcher
+    # Stops waiting unlock watchers (one file per toast).
+    Get-ChildItem -LiteralPath $script:StateDir -Filter ($safe + '.away*.json') -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     $removed = Remove-SessionToasts (Get-SessionGroup $safe)
     Write-ActivityLog ('CLEARED | {0} toast(s) of this chat removed (you replied)' -f $removed)
 }
@@ -1101,7 +1221,8 @@ function Invoke-Main {
 
     if ($Event -eq 'setup') { Invoke-SetupEvent; return }
     if ($script:PluginMode -and (Test-Path -LiteralPath (Get-ManualInstallMarker))) { return }
-    if ($Event -eq 'unlock') { Invoke-UnlockWatch $Session; return }
+    if ($Event -eq 'unlock') { Invoke-UnlockWatch $Session $Tag; return }
+    if ($Event -eq 'lockwatch') { Invoke-LockWatch; return }
 
     $payload = Read-Payload
     if ($null -eq $payload) { Write-ErrorLog 'no JSON payload on stdin'; return }
