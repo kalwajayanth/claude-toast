@@ -155,7 +155,22 @@ function Send-Click([string]$sessionId, [string]$spec) {
     $action = $parts[0]; $q = $parts[1]; $o = if ($parts.Count -gt 2) { $parts[2] } else { '' }
     $sessionFile = Join-Path $stateDir "$sessionId.session.json"
     $eventsDir   = Join-Path $stateDir "$sessionId.events"
-    if ($action -eq 'settle')   { Start-Sleep -Milliseconds 2500; return }      # toast up, lock watcher started
+    if ($action -eq 'settle') {
+        # Wait until the chat's toast is up and the lock watcher runs (a fixed sleep fails on a busy PC).
+        $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        $aumid = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        $m = $null; $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not @([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($aumid) | Where-Object { $_.Group -eq "ct-$sessionId" }).Count) {
+            if ($sw.Elapsed.TotalSeconds -gt 15) { throw 'toast never appeared' }
+            Start-Sleep -Milliseconds 100
+        }
+        while (-not [System.Threading.Mutex]::TryOpenExisting('Local\claude-toast-lockwatch-test', [ref]$m)) {
+            if ($sw.Elapsed.TotalSeconds -gt 20) { throw 'lock watcher never started' }
+            Start-Sleep -Milliseconds 100
+        }
+        $m.Dispose(); Start-Sleep -Milliseconds 600          # one poll of the watcher (500 ms)
+        return
+    }
     if ($action -eq 'lockonly') { [System.IO.File]::WriteAllText($fakeLock, 'x'); return }
     if ($action -eq 'gone') {
         # The chat's toasts must leave the notification list (= the lock screen) within $q seconds.
