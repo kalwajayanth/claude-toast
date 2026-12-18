@@ -909,8 +909,8 @@ function Clear-WatchedToasts {
         if (-not $watching) { continue }
         $mine = @($toasts | Where-Object { $_.Group -eq $group })
         foreach ($toast in $mine) { $history.Remove($toast.Tag, $group, $script:AppId) }
-        Clear-PhonePush $group.Substring(3)
         Write-ActivityLog ('CLEARED | you switched to this chat - {0} toast(s) removed | {1}' -f $mine.Count, $chatName)
+        Clear-PhonePush $group.Substring(3)
     }
 }
 

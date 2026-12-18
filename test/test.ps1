@@ -126,11 +126,11 @@ $cases = @(
        ExpectLog = '(?s)LOCKSCREEN \| screen locked for 2 s - removed 1 toast.*RESHOWN \| screen unlocked - the toast pops up again.*\] SHOWN \|' }
     @{ Id = '24'; File = '08-stop.json';                 Event = 'stop';         Config = 'watchclear';  Expect = 'SHOWN'
        What = '"Response ready" is up, you switch to that chat''s terminal tab yourself -> the toast goes away'
-       FreshLockWatch = $true; Clicks = @('settle', 'watchonly', 'gone 3')
+       FreshLockWatch = $true; Clicks = @('settle', 'watchonly', 'gone 3', 'wait 1')
        ExpectLog = '(?s)\] SHOWN \|.*CLEARED \| you switched to this chat - 1 toast\(s\) removed' }
     @{ Id = '25'; File = '08-stop.json';                 Event = 'stop';         Config = 'live';        Expect = 'SHOWN'
        What = 'config.json changes while the hidden watcher runs -> it uses the new settings without a restart'
-       FreshLockWatch = $true; Clicks = @('settle', 'watchonly', 'still 3', 'setconfig live watchclear', 'gone 5')
+       FreshLockWatch = $true; Clicks = @('settle', 'watchonly', 'still 3', 'setconfig live watchclear', 'gone 5', 'wait 1')
        ExpectLog = '(?s)\] SHOWN \|.*CONFIG \| config.json changed - settings reloaded.*CLEARED \| you switched to this chat - 1 toast\(s\) removed' }
     # Phone pushes: only when you're away, after delaySeconds (1 s here, 3 s for "phoneslow").
     @{ Id = '26'; File = '08-stop.json'; Event = 'stop'; Config = 'phone';        Expect = 'SHOWN'; LockedAtStart = $true
