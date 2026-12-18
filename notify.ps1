@@ -459,14 +459,6 @@ function Show-InfoToast($ctx, [string]$body, $blocks, [string]$attribution, [str
     }
 }
 
-# Phone push right away (lib\phone.ps1 does the sending). Off unless config.json says otherwise.
-function Send-NtfySafe([string]$title, [string]$body, $blocks, [string]$kind) {
-    if ((Get-ConfigValue 'ntfy.enabled' $false) -ne $true) { return }
-    $details = (Get-ConfigValue 'ntfy.includeDetails' $false) -eq $true
-    try { Send-Ntfy $title (Get-PhoneText $kind $body $blocks '' $details) (Get-PhonePriority $kind) (Get-PhoneTags $kind) }
-    catch { Write-ErrorLog ('ntfy failed: ' + (Format-ErrorRecord $_)) }
-}
-
 # ------------------------------------------------------------------ chat / terminal helpers
 
 function Get-SafeId([string]$id) {
@@ -731,6 +723,9 @@ function Stop-ToastWait($ctx, [string]$outcome, [string]$detail) {
     if ($outcome -ne 'timeout') { Set-QuestionMarker $ctx.SafeId }
     else { Remove-Item -LiteralPath (Get-MarkerPath $ctx.SafeId) -Force -ErrorAction SilentlyContinue }
     Write-ActivityLog ('RESULT | {0} | {1}' -f $outcome, $detail)
+    # Phone: answered here = nothing to push; timed out = Claude still waits in the terminal.
+    if ($outcome -in @('answered', 'allowed', 'denied', 'terminal')) { Clear-PhonePush $ctx.SafeId }
+    elseif ($outcome -eq 'timeout') { Set-PhonePushTimedOut $ctx.SafeId }
     if ($outcome -eq 'locked' -and $ctx.AwayToast) {
         try { Start-UnlockWatch $ctx } catch { Write-ErrorLog ('unlock watcher failed: ' + (Format-ErrorRecord $_)) }
     }
@@ -914,6 +909,7 @@ function Clear-WatchedToasts {
         if (-not $watching) { continue }
         $mine = @($toasts | Where-Object { $_.Group -eq $group })
         foreach ($toast in $mine) { $history.Remove($toast.Tag, $group, $script:AppId) }
+        Clear-PhonePush $group.Substring(3)
         Write-ActivityLog ('CLEARED | you switched to this chat - {0} toast(s) removed | {1}' -f $mine.Count, $chatName)
     }
 }
@@ -1080,7 +1076,7 @@ function Wait-ForToastAnswers($payload, $questions, [string]$chatName, $summary)
             # Runs inside Wait-NextClick; PowerShell's dynamic scoping sees this loop's current variables.
             $ctx.Reshow = { Show-QuestionToast $ctx $questions $qi $selected $false '' }
             if ($qi -eq 0) {
-                Send-NtfySafe $chatName $summary.Body $summary.Blocks 'question'
+                Add-PhonePush $ctx 'question' $summary.Body $summary.Blocks ''
                 Update-WaitTerminal $ctx
             }
             $answered = $false
@@ -1152,7 +1148,7 @@ function Invoke-QuestionEvent($payload) {
     $attribution = Format-OneLine ([string]$questions[0].header)
     if ($questions.Count -gt 1) { $attribution = ('{0} questions' -f $questions.Count) }
     Show-InfoToast $ctx $summary.Body $summary.Blocks $attribution 'question' 'question'
-    Send-NtfySafe $chatName $summary.Body $summary.Blocks 'question'
+    Add-PhonePush $ctx 'question' $summary.Body $summary.Blocks ''
 }
 
 # ------------------------------------------------------------------ permissions (PermissionRequest)
@@ -1203,7 +1199,7 @@ function Invoke-PermissionEvent($payload) {
         $ctx.Shown.Add($tag)
         $ctx.Reshow = { Show-ActionToast $ctx $what.Verb $blocks "Permission needed - $tool" $buttons 'permission' $tag $false $null '' (Get-ActionUri 'terminal' $ctx 0 -1) }
         $ctx.AwayToast = @{ Body = $what.Verb; Blocks = $blocks; Attribution = "Permission needed while you were away - answer in the terminal"; Kind = 'permission' }
-        Send-NtfySafe $chatName $what.Verb $blocks 'permission'
+        Add-PhonePush $ctx 'permission' $what.Verb $blocks $tool
         Update-WaitTerminal $ctx
 
         while ($true) {
@@ -1259,7 +1255,7 @@ function Invoke-NotificationEvent($payload) {
     $attribution = if ($type -eq 'permission_prompt') { 'Permission needed - answer in the terminal' } else { 'Claude Code' }
     $ctx = New-ToastContext $payload $chatName
     Show-InfoToast $ctx (Limit-Text $message 160) @() $attribution 'permission' 'notice'
-    Send-NtfySafe $chatName (Limit-Text $message 160) @() 'permission'
+    Add-PhonePush $ctx 'permission' (Limit-Text $message 160) @() ''
 }
 
 # Stop: Claude finished its reply. One toast per reply (it replaces the previous one of this chat).
@@ -1272,7 +1268,7 @@ function Invoke-StopEvent($payload) {
     $ctx = New-ToastContext $payload $chatName
     Remove-Toast 'away' $ctx.Group      # the prompt from while you were away has been answered by now
     Show-InfoToast $ctx 'Claude finished - response ready' $blocks 'Response ready' 'ready' 'ready'
-    Send-NtfySafe $chatName 'Claude finished - response ready' $blocks 'ready'
+    Add-PhonePush $ctx 'ready' 'Claude finished - response ready' $blocks ''
 }
 
 # UserPromptSubmit: you replied in this chat, so its toasts are out of date.
@@ -1281,6 +1277,7 @@ function Invoke-PromptEvent($payload) {
     # Stops waiting unlock watchers (one file per toast).
     Get-ChildItem -LiteralPath $script:StateDir -Filter ($safe + '.away*.json') -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     $removed = Remove-SessionToasts (Get-SessionGroup $safe)
+    Clear-PhonePush $safe
     Write-ActivityLog ('CLEARED | {0} toast(s) of this chat removed (you replied)' -f $removed)
 }
 
@@ -1328,6 +1325,7 @@ function Invoke-Main {
     if ($Event -eq 'unlock') { Invoke-UnlockWatch $Session $Tag; return }
     if ($Event -eq 'lockwatch') { Invoke-LockWatch; return }
     if ($Event -eq 'phonetest') { Invoke-PhoneTest; return }
+    if ($Event -eq 'phonewatch') { Invoke-PhoneWatch; return }
 
     $payload = Read-Payload
     if ($null -eq $payload) { Write-ErrorLog 'no JSON payload on stdin'; return }
