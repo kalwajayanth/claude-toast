@@ -204,6 +204,19 @@ config (with `skipWhenWatching` off); your `config.json` is not used.
 | `23` toast already up when you lock | "Response ready" leaves the lock screen after `lockScreenSeconds` (2 s here), pops up again on unlock |
 | `24` you switch to the chat yourself | "Response ready" is removed within 3 s (this case runs with `skipWhenWatching` on) |
 | `25` config changed while a toast is up | the hidden watcher picks up the edited config (`skipWhenWatching` turned on) without a restart |
+| `26` finished while locked (phone) | one short phone push: "Claude finished" |
+| `27` finished while you use the laptop | **no** phone push |
+| `28` no input for 400 s | phone push (walked away without locking) |
+| `29` / `29b` Remote Control on | **no** phone push / with `skipWhenRemoteControl` off: push anyway |
+| `30` Remote Control file of a Claude that exited | ignored, push |
+| `31` two chats while locked | two separate pushes, one per chat |
+| `32` / `33` you reply / unlock within `delaySeconds` | **no** phone push |
+| `34` `includeDetails` on | the push has the start of the reply |
+| `35` push queued over 60 min ago (laptop slept) | dropped |
+| `36` ntfy server unreachable | one error in `error.log`, no hang, no retry |
+| `37` toast dismissed, then you walk away | **no** phone push (handled at the laptop) |
+
+Phone cases never reach the network: pushes are written to a file (`CLAUDE_TOAST_FAKE_NTFY`).
 
 Options: `-Only 09` runs one case, `-DelaySeconds 0` skips the pauses between cases.
 
@@ -215,6 +228,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\test\test-plugin.ps1
 
 It uses a temporary data folder and a fake `settings.json`; your `claude-toast:` link handler is
 saved before and restored after. Validate the plugin manifests with `claude plugin validate .`.
+
+The phone setup (`phone-setup.ps1`) has its own check, in a temporary data folder:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\test\test-phone-setup.ps1
+```
 
 ## Uninstall
 
@@ -251,7 +270,8 @@ settings (and is noted in `logs\error.log`).
     "permission": "ms-winsoundevent:Notification.Default",
     "ready":      "ms-winsoundevent:Notification.IM"
   },
-  "ntfy": { "enabled": false, "server": "https://ntfy.sh", "topic": "", "token": "" }
+  "ntfy": { "enabled": false, "server": "https://ntfy.sh", "topic": "", "token": "",
+            "delaySeconds": 30, "idleSeconds": 300, "skipWhenRemoteControl": true }
 }
 ```
 
@@ -267,14 +287,51 @@ settings (and is noted in `logs\error.log`).
   `.SMS`), or `"silent"`. Questions, permissions and "Response ready" each sound different.
 * **debug** — `true` logs every toast, click and result to `logs\activity.log`
   (or set the env var `CLAUDE_TOAST_DEBUG=1`).
-* **ntfy** — optional phone push via [ntfy](https://ntfy.sh), off by default (notify only —
-  answering from the phone is not built yet):
-  1. install the ntfy app (Android/iOS) and subscribe to a topic;
-  2. set `"enabled": true` and `"topic"` to that name.
+* **ntfy** — phone notifications, off by default; see [Phone notifications](#phone-notifications).
 
-  **Topics on ntfy.sh are public** — anyone who knows the name can read them. Use a long random
-  name (e.g. `claude-toast-7f3k9q2m`), or your own ntfy server with `"server"` and `"token"`.
-  The push has a 3 s timeout, so a dead network can't hang Claude.
+## Phone notifications
+
+claude-toast can also send a push to your phone through [ntfy](https://ntfy.sh) — **only when
+you're away from the laptop**. It's off until you set it up.
+
+**When you get a push:** a chat needs you (a question or permission: Claude is stuck), or Claude
+finished a reply. Each chat gets its own push. The push waits `delaySeconds` (30 s) first, then
+goes out only if you're still away:
+
+| Situation | Phone |
+|---|---|
+| You're looking at that chat in Windows Terminal | no (no toast either) |
+| Laptop unlocked and you used mouse or keyboard in the last `idleSeconds` (5 min) | no — the toast is enough |
+| Screen locked, or no input for 5 min (you walked off without locking) | **yes** |
+| You replied, answered or dismissed the toast, switched to the chat or unlocked within the 30 s | no |
+| That chat has **Remote Control** on (`skipWhenRemoteControl`) | no — the Claude app has it |
+| Queued over 60 min ago (e.g. the laptop slept) | dropped |
+
+"Away" counts mouse and keyboard only: watching a video for 5 minutes counts as away.
+Remote Control is read from Claude Code's own session files (`~\.claude\sessions`); if they
+can't be read, the push goes out.
+
+**Set it up** — pick one:
+
+1. **ntfy.sh (easiest, about 2 minutes):** install the ntfy app on your phone, then run
+   `/claudecode-notification-toast:phone-setup` in Claude Code (installed by hand:
+   `powershell -NoProfile -ExecutionPolicy Bypass -File .\phone-setup.ps1`). It picks a random
+   topic, tells you how to subscribe, and sends a test push. **Topics on ntfy.sh are public** —
+   the name is the only secret — so these pushes carry short text only ("Claude finished",
+   "Claude needs your permission - Bash").
+2. **Your own ntfy server** (e.g. a homelab reached over Tailscale):
+   `phone-setup.ps1 -Server https://ntfy.your-server -Token <access token>` (or pass the same
+   arguments to the slash command). Pushes then carry the full text (`includeDetails`). Your
+   phone needs to reach the server (Tailscale on).
+
+Installed by hand, the settings land in `config.json` next to the scripts — don't commit your
+topic or token to a public repo.
+
+**Settings** (in `"ntfy"`): `enabled`, `server`, `topic`, `token`; `delaySeconds` (30);
+`idleSeconds` (300); `skipWhenRemoteControl` (`true`); `includeDetails` (`false` on ntfy.sh, set
+to `true` by setup for your own server). A push has a 3 s timeout, so a dead network can't hang
+anything; a hidden watcher (`notify.ps1 -Event phonewatch`) waits for the right moment and quits
+once nothing is queued. Answering from the phone (Allow / Deny) is not built yet.
 
 ## Troubleshooting
 
@@ -323,10 +380,13 @@ answer.ps1        claude-toast: link handler - records button clicks, focuses th
 install.ps1       merge hooks into ~/.claude/settings.json (backup, idempotent) + register links
 uninstall.ps1     remove only claude-toast's hooks and link handler
 lib/settings.ps1  shared settings.json read/merge/write + link registration helpers
+lib/phone.ps1     phone pushes: queue, "are you away?", Remote Control check, ntfy
+phone-setup.ps1   turn on phone pushes (topic, server, token) and send a test push
+commands/         the plugin's /phone-setup command
 config.json       interactive answering, sounds, de-dup window, debug, ntfy (defaults)
 .claude-plugin/   plugin.json (the plugin) + marketplace.json (this repo as its marketplace)
 hooks/hooks.json  the plugin's hooks (same events as install.ps1, plus SessionStart setup)
-test/             payloads, sample transcripts, test.ps1, test-plugin.ps1
+test/             payloads, sample transcripts, test.ps1, test-plugin.ps1, test-phone-setup.ps1
 logs/             error.log (+ activity.log when debug is on)        — created at runtime
 state/            de-dup markers, pending prompts, clicks, focus info — created at runtime
 LICENSE           MIT

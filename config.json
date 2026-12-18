@@ -17,6 +17,9 @@
     "enabled": false,
     "server": "https://ntfy.sh",
     "topic": "",
-    "token": ""
+    "token": "",
+    "delaySeconds": 30,
+    "idleSeconds": 300,
+    "skipWhenRemoteControl": true
   }
 }
