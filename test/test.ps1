@@ -47,6 +47,7 @@ $configs = @{
     phone       = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1 } }'
     phoneslow   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 3 } }'
     phonedetails = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1, "includeDetails": true } }'
+    phonerc     = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1, "skipWhenRemoteControl": false } }'
     phonedown   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1, "server": "http://127.0.0.1:9" } }'
 }
 foreach ($k in $configs.Keys) { [System.IO.File]::WriteAllText((Join-Path $cfgDir "$k.json"), $configs[$k], $utf8) }
@@ -55,6 +56,7 @@ $fakeLock  = Join-Path $cfgDir 'fake-lock'
 $fakeWatch = Join-Path $cfgDir 'fake-watch'
 $fakeNtfy  = Join-Path $cfgDir 'fake-ntfy.jsonl'     # phone pushes land here, one JSON per line
 $fakeIdle  = Join-Path $cfgDir 'fake-idle'           # seconds since your last mouse/keyboard input
+$fakeSessions = Join-Path $cfgDir 'sessions'         # stands in for ~\.claude\sessions (Remote Control status)
 Remove-Item $fakeLock, $fakeWatch -Force -ErrorAction SilentlyContinue
 
 # Multi-select buttons are checkboxes: "☐ 1" / "☑ 1" (written as char codes: this file has no BOM).
@@ -142,6 +144,15 @@ $cases = @(
     @{ Id = '28'; File = '08-stop.json'; Event = 'stop'; Config = 'phone';        Expect = 'SHOWN'
        What = 'no mouse/keyboard input for 400 s (walked away without locking) -> phone push'
        Clicks = @('idle 400', 'pushes 1') }
+    @{ Id = '29'; File = '08-stop.json'; Event = 'stop'; Config = 'phone';        Expect = 'SHOWN'; LockedAtStart = $true
+       What = 'Remote Control is on for that chat -> no phone push (the Claude app has it)'
+       Clicks = @('rcsession test-session-b on', 'nopush 4'); ExpectLog = 'PHONE \| skipped - Remote Control is on' }
+    @{ Id = '29b'; File = '08-stop.json'; Event = 'stop'; Config = 'phonerc';     Expect = 'SHOWN'; LockedAtStart = $true
+       What = 'Remote Control is on, skipWhenRemoteControl turned off -> phone push anyway'
+       Clicks = @('rcsession test-session-b on', 'pushes 1') }
+    @{ Id = '30'; File = '08-stop.json'; Event = 'stop'; Config = 'phone';        Expect = 'SHOWN'; LockedAtStart = $true
+       What = 'Remote Control file left by a Claude that has exited -> ignored, phone push'
+       Clicks = @('rcsession test-session-b stale', 'pushes 1') }
     @{ Id = '31'; File = '08-stop.json'; Event = 'stop'; Config = 'phone';        Expect = 'SHOWN'; LockedAtStart = $true
        What = 'two chats need you while locked -> two separate pushes, one per chat'
        Clicks = @('hook 05-permission-prompt.json notification', 'pushes 2 my-api', 'pushhas Refactor_auth') }
@@ -192,6 +203,7 @@ function Start-Notify([string]$event, [byte[]]$stdin, [string]$configName, [stri
     $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_LOCK'] = $fakeLock
     $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_WATCH'] = $fakeWatch
     $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_IDLE'] = $fakeIdle
+    $psi.EnvironmentVariables['CLAUDE_TOAST_SESSIONS_DIR'] = $fakeSessions
     if (-not $script:NoFakeNtfy) { $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_NTFY'] = $fakeNtfy }
     $proc = [System.Diagnostics.Process]::Start($psi)
     $proc.StandardInput.BaseStream.Write($stdin, 0, $stdin.Length)
@@ -250,6 +262,16 @@ function Send-Click([string]$sessionId, [string]$spec) {
         $other = Start-Notify $o ($utf8.GetBytes($text.Replace('__TEST_DIR__', $testDirForJson))) $case.Config
         if (-not $other.Proc.WaitForExit(15000)) { $other.Proc.Kill(); throw "hook $q did not exit" }
         $script:ExtraSessions += ($text | ConvertFrom-Json).session_id
+        return
+    }
+    if ($action -eq 'rcsession') {
+        # Claude Code's status file for session $q: Remote Control on / off, or left by a Claude
+        # that has exited (stale: same PID, other start time).
+        $me = Get-Process -Id $PID
+        $bridge = if ($o -eq 'off') { $null } else { 'session_test' }
+        $start = if ($o -eq 'stale') { '1' } else { [string]$me.StartTime.ToFileTimeUtc() }
+        $status = [ordered]@{ pid = $PID; sessionId = $q; procStart = $start; bridgeSessionId = $bridge }
+        [System.IO.File]::WriteAllText((Join-Path $fakeSessions "$PID.json"), ($status | ConvertTo-Json -Compress), $utf8)
         return
     }
     if ($action -eq 'queued') {
@@ -382,6 +404,8 @@ foreach ($case in $cases) {
     $script:NoFakeNtfy = [bool]$case.NoFakeNtfy
     $script:ExtraSessions = @()
     Remove-Item -LiteralPath $fakeNtfy, $fakeIdle -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $fakeSessions) { Remove-Item -LiteralPath $fakeSessions -Recurse -Force }
+    $null = New-Item -ItemType Directory -Path $fakeSessions -Force
     if ($case.Config -like 'phone*') {
         # Phone cases: drop queued test pushes, then let the previous phone watcher quit.
         Get-ChildItem -LiteralPath (Join-Path $stateDir 'phone') -Filter 'test-*' -ErrorAction SilentlyContinue | Remove-Item -Force

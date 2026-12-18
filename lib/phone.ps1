@@ -154,6 +154,34 @@ function Test-PhoneEntryHandled($entry) {
     return $true
 }
 
+# ------------------------------------------------------------------ Remote Control
+# Claude Code keeps a status file per running session in ~\.claude\sessions\<pid>.json; while
+# Remote Control is on, its bridgeSessionId is set (it clears when Remote Control disconnects).
+# The file is Claude Code's own and undocumented: anything unexpected means 'unknown' = push.
+
+function Get-ClaudeSessionsDir {
+    if ($env:CLAUDE_TOAST_SESSIONS_DIR) { return $env:CLAUDE_TOAST_SESSIONS_DIR }    # tests
+    $base = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }
+    return (Join-Path $base 'sessions')
+}
+
+# 'on' | 'off' | 'unknown' for the chat with this (safe) session id.
+function Get-RemoteControlState([string]$safeId) {
+    try {
+        foreach ($file in @(Get-ChildItem -LiteralPath (Get-ClaudeSessionsDir) -Filter '*.json' -File -ErrorAction Stop)) {
+            $status = $null
+            try { $status = [System.IO.File]::ReadAllText($file.FullName, $script:Utf8) | ConvertFrom-Json } catch { continue }
+            if ((Get-SafeId ([string]$status.sessionId)) -ne $safeId) { continue }
+            # Only a running Claude counts: same PID and the same start time (PIDs get reused).
+            $proc = Get-Process -Id ([int]$status.pid) -ErrorAction SilentlyContinue
+            if (-not $proc -or [string]$proc.StartTime.ToFileTimeUtc() -ne [string]$status.procStart) { continue }
+            if ([string]$status.bridgeSessionId) { return 'on' }
+            return 'off'
+        }
+    } catch { }
+    return 'unknown'
+}
+
 # ------------------------------------------------------------------ the phone watcher
 
 function Get-PhoneWatchMutexName {
@@ -213,6 +241,10 @@ function Invoke-PhoneWatch {
                 if ($null -eq $away) { $away = Test-UserAway }
                 if (-not $away) { continue }
                 Remove-Item -LiteralPath $e.Path -Force -ErrorAction SilentlyContinue
+                # Remote Control on: that chat is in the Claude app on your phone already.
+                if ((Get-ConfigValue 'ntfy.skipWhenRemoteControl' $true) -eq $true -and (Get-RemoteControlState ([string]$e.Entry.sessionId)) -eq 'on') {
+                    Write-ActivityLog "PHONE | skipped - Remote Control is on | $chat"; continue
+                }
                 Send-PhonePush $e.Entry
             }
             Start-Sleep -Milliseconds 1000
