@@ -459,32 +459,12 @@ function Show-InfoToast($ctx, [string]$body, $blocks, [string]$attribution, [str
     }
 }
 
-# Optional phone push via ntfy (https://ntfy.sh). Off unless config.json says otherwise.
-function Send-Ntfy([string]$title, [string]$body, $blocks, [string]$kind) {
-    if ((Get-ConfigValue 'ntfy.enabled' $false) -ne $true) { return }
-    $topic = [string](Get-ConfigValue 'ntfy.topic' '')
-    if (-not $topic) { Write-ErrorLog 'ntfy.enabled is true but ntfy.topic is empty'; return }
-    $server = ([string](Get-ConfigValue 'ntfy.server' 'https://ntfy.sh')).TrimEnd('/')
-    $tags = @{ question = 'question'; permission = 'lock'; ready = 'white_check_mark' }
-    $message = [ordered]@{
-        topic    = $topic
-        title    = $title
-        message  = (@($body, (Get-BlockText $blocks "`n" "`n`n")) | Where-Object { $_ }) -join "`n"
-        priority = $(if ($kind -eq 'ready') { 3 } else { 4 })
-        tags     = @($tags[$kind])
-    }
-    $headers = @{}
-    $token = [string](Get-ConfigValue 'ntfy.token' '')
-    if ($token) { $headers['Authorization'] = "Bearer $token" }
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $bytes = $script:Utf8.GetBytes((ConvertTo-Json $message -Compress))
-    $null = Invoke-RestMethod -Uri $server -Method Post -Body $bytes -Headers $headers `
-        -ContentType 'application/json; charset=utf-8' -TimeoutSec 3 -UseBasicParsing
-    Write-ActivityLog "NTFY | sent to $server/$topic"
-}
-
+# Phone push right away (lib\phone.ps1 does the sending). Off unless config.json says otherwise.
 function Send-NtfySafe([string]$title, [string]$body, $blocks, [string]$kind) {
-    try { Send-Ntfy $title $body $blocks $kind } catch { Write-ErrorLog ('ntfy failed: ' + (Format-ErrorRecord $_)) }
+    if ((Get-ConfigValue 'ntfy.enabled' $false) -ne $true) { return }
+    $details = (Get-ConfigValue 'ntfy.includeDetails' $false) -eq $true
+    try { Send-Ntfy $title (Get-PhoneText $kind $body $blocks '' $details) (Get-PhonePriority $kind) (Get-PhoneTags $kind) }
+    catch { Write-ErrorLog ('ntfy failed: ' + (Format-ErrorRecord $_)) }
 }
 
 # ------------------------------------------------------------------ chat / terminal helpers
@@ -1337,6 +1317,8 @@ function Invoke-SetupEvent {
     }
 }
 
+. (Join-Path $script:Root 'lib\phone.ps1')
+
 function Invoke-Main {
     $script:Config = Read-Config
     Set-DebugOn
@@ -1345,6 +1327,7 @@ function Invoke-Main {
     if ($script:PluginMode -and (Test-Path -LiteralPath (Get-ManualInstallMarker))) { return }
     if ($Event -eq 'unlock') { Invoke-UnlockWatch $Session $Tag; return }
     if ($Event -eq 'lockwatch') { Invoke-LockWatch; return }
+    if ($Event -eq 'phonetest') { Invoke-PhoneTest; return }
 
     $payload = Read-Payload
     if ($null -eq $payload) { Write-ErrorLog 'no JSON payload on stdin'; return }

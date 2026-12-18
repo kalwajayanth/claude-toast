@@ -43,11 +43,15 @@ $configs = @{
     lockfast    = '{ "lockScreenSeconds": 2, "interactive": { "enabled": false, "skipWhenWatching": false } }'
     watchclear  = '{ "interactive": { "enabled": false, "skipWhenWatching": true } }'
     live        = '{ "interactive": { "enabled": false, "skipWhenWatching": false } }'   # case 25 rewrites it
+    # Phone pushes: written to $fakeNtfy instead of the network (see Start-Notify).
+    phone       = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1 } }'
+    phonedown   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1, "server": "http://127.0.0.1:9" } }'
 }
 foreach ($k in $configs.Keys) { [System.IO.File]::WriteAllText((Join-Path $cfgDir "$k.json"), $configs[$k], $utf8) }
 # Files that make notify.ps1 believe the screen is locked / you are looking at the chat (tests only).
 $fakeLock  = Join-Path $cfgDir 'fake-lock'
 $fakeWatch = Join-Path $cfgDir 'fake-watch'
+$fakeNtfy  = Join-Path $cfgDir 'fake-ntfy.jsonl'     # phone pushes land here, one JSON per line
 Remove-Item $fakeLock, $fakeWatch -Force -ErrorAction SilentlyContinue
 
 # Multi-select buttons are checkboxes: "☐ 1" / "☑ 1" (written as char codes: this file has no BOM).
@@ -139,10 +143,10 @@ function Get-NewText([string]$path, [long]$from) {
     return $utf8.GetString($bytes, [int]$from, [int]($bytes.Length - $from)).Trim()
 }
 
-function Start-Notify([string]$event, [byte[]]$stdin, [string]$configName) {
+function Start-Notify([string]$event, [byte[]]$stdin, [string]$configName, [string[]]$extraArgs) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $psExe
-    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$notify`" -Event $event"
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$notify`" -Event $event " + ($extraArgs -join ' ')
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
@@ -153,6 +157,7 @@ function Start-Notify([string]$event, [byte[]]$stdin, [string]$configName) {
     $psi.EnvironmentVariables['CLAUDE_TOAST_CONFIG'] = (Join-Path $cfgDir "$configName.json")
     $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_LOCK'] = $fakeLock
     $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_WATCH'] = $fakeWatch
+    if (-not $script:NoFakeNtfy) { $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_NTFY'] = $fakeNtfy }
     $proc = [System.Diagnostics.Process]::Start($psi)
     $proc.StandardInput.BaseStream.Write($stdin, 0, $stdin.Length)
     $proc.StandardInput.Close()
@@ -182,6 +187,18 @@ function Send-Click([string]$sessionId, [string]$spec) {
         return
     }
     if ($action -eq 'lockonly') { [System.IO.File]::WriteAllText($fakeLock, 'x'); return }
+    if ($action -eq 'pushes') {
+        # Exactly $q phone pushes (in $fakeNtfy), optionally matching a regex ("_" = space).
+        $want = [int]$q
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($sw.Elapsed.TotalSeconds -lt 8 -and @(Get-PushLines).Count -lt $want) { Start-Sleep -Milliseconds 100 }
+        Start-Sleep -Milliseconds 1000          # and no more after that
+        $lines = @(Get-PushLines)
+        if ($lines.Count -ne $want) { throw "expected $want phone push(es), got $($lines.Count)" }
+        if ($o -and ($lines -join "`n") -notmatch $o.Replace('_', ' ')) { throw "phone push does not match '$($o.Replace('_', ' '))': $($lines -join ' / ')" }
+        return
+    }
+    if ($action -eq 'wait') { Start-Sleep -Milliseconds ([int]([double]$q * 1000)); return }
     if ($action -eq 'watchonly') { [System.IO.File]::WriteAllText($fakeWatch, 'x'); return }      # you switch to the chat
     if ($action -eq 'setconfig') {
         # You edit config.json: "setconfig <config> <other>" gives <config> the settings of <other>.
@@ -263,6 +280,11 @@ function Send-Click([string]$sessionId, [string]$spec) {
     } while ($pending -gt 0 -and (Get-Date) -lt $deadline)
 }
 
+function Get-PushLines {
+    if (-not (Test-Path -LiteralPath $fakeNtfy)) { return @() }
+    return @([System.IO.File]::ReadAllLines($fakeNtfy, $utf8) | Where-Object { $_ })
+}
+
 function Clear-TestToasts([string]$sessionId) {
     try {
         $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
@@ -283,6 +305,8 @@ foreach ($case in $cases) {
     $activityStart = Get-FileLength $activity
     $errorStart    = Get-FileLength $errorLog
     $script:ReshowMs = -1
+    $script:NoFakeNtfy = [bool]$case.NoFakeNtfy
+    Remove-Item -LiteralPath $fakeNtfy -Force -ErrorAction SilentlyContinue
     if ($case.FreshLockWatch) {
         # One lock watcher at a time: let the previous case's watcher (its own config) quit first.
         # One may still be starting up (a toast re-shown at the end of the last case), so wait
@@ -348,6 +372,7 @@ foreach ($case in $cases) {
         if (-not $case.Clicks -and $watch.ElapsedMilliseconds -gt 5000) { $problems += "slow: $($watch.ElapsedMilliseconds) ms" }
         if ($outcome -ne $case.Expect) { $problems += "expected $($case.Expect), got $outcome" }
     }
+    if ($case.AllowError) { $errors = (@($errors -split "`r?`n") | Where-Object { $_ -and $_ -notmatch $case.AllowError }) -join "`n" }
     if ($case.Expect -ne 'ERROR' -and $errors) { $problems += "error.log: $errors" }
     if ($case.ExpectLog -and $did -notmatch $case.ExpectLog) { $problems += "expected a $($case.ExpectLog) entry in the activity log" }
     if ($case.MaxReshowMs) {
@@ -383,6 +408,26 @@ foreach ($case in $cases) {
     if ($DelaySeconds -gt 0) { Start-Sleep -Milliseconds ([int]($DelaySeconds * 1000)) }
     # Toasts stay until clicked; clear this case's so the next one can pop up (13's are left for 14 to clear).
     if ($session -and $case.Id -ne '13') { Clear-TestToasts $session }
+}
+
+# Test push (phone-setup.ps1 sends it): one push right away, no rules.
+if (-not $Only -or 'phonetest' -like "$Only*") {
+    $script:NoFakeNtfy = $false
+    Remove-Item -LiteralPath $fakeNtfy -Force -ErrorAction SilentlyContinue
+    $errorStart = Get-FileLength $errorLog
+    $run = Start-Notify 'phonetest' ([byte[]]@()) 'phone'
+    $null = $run.Proc.WaitForExit(15000)
+    $lines = @(Get-PushLines)
+    $errors = Get-NewText $errorLog $errorStart
+    $problems = @()
+    if ($lines.Count -ne 1) { $problems += "expected 1 phone push, got $($lines.Count)" }
+    elseif ($lines[0] -notmatch '"title":"claude-toast"') { $problems += "unexpected push: $($lines[0])" }
+    if ($errors) { $problems += "error.log: $errors" }
+    $mark = if ($problems.Count) { 'FAIL' } else { 'ok  ' }
+    Write-Host ('[{0}] phonetest  test push from phone-setup' -f $mark) -ForegroundColor $(if ($problems.Count) { 'Red' } else { 'Green' })
+    foreach ($p in $problems) { Write-Host "       !! $p" -ForegroundColor Red }
+    if ($problems.Count) { $failures++ }
+    Write-Host ''
 }
 
 # Remove de-dup markers written by the fake test sessions.
