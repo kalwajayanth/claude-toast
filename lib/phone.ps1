@@ -64,22 +64,25 @@ function Get-PhoneQueuePath([string]$safeId, [string]$slot) { return (Join-Path 
 
 function Add-PhonePush($ctx, [string]$kind, [string]$body, $blocks, [string]$tool) {
     if ((Get-ConfigValue 'ntfy.enabled' $false) -ne $true) { return }
-    $dir = Get-PhoneDir
-    if (-not (Test-Path -LiteralPath $dir)) { $null = New-Item -ItemType Directory -Path $dir -Force }
-    $slot = 'wait'
-    if ($kind -eq 'ready') {
-        $slot = 'ready'
-        Remove-Item -LiteralPath (Get-PhoneQueuePath $ctx.SafeId 'wait') -Force -ErrorAction SilentlyContinue   # Claude got past it
-    }
-    $plain = foreach ($block in @($blocks)) {
-        if ($null -ne $block) { [ordered]@{ Heading = [string]$block.Heading; Lines = @($block.Lines); Caption = [string]$block.Caption } }
-    }
-    Write-JsonFile (Get-PhoneQueuePath $ctx.SafeId $slot) ([ordered]@{
-        sessionId = $ctx.SafeId; chatName = $ctx.ChatName; kind = $kind; body = $body; blocks = @($plain); tool = $tool
-        createdAt = [DateTime]::UtcNow.ToString('o'); timedOut = $false
-    })
-    Write-ActivityLog ('PHONE | queued | {0} | {1}' -f $kind, $ctx.ChatName)
-    try { Start-PhoneWatch } catch { Write-ErrorLog ('phone watcher failed: ' + (Format-ErrorRecord $_)) }
+    # A phone problem must never break the hook (e.g. take down a permission toast).
+    try {
+        $dir = Get-PhoneDir
+        if (-not (Test-Path -LiteralPath $dir)) { $null = New-Item -ItemType Directory -Path $dir -Force }
+        $slot = 'wait'
+        if ($kind -eq 'ready') {
+            $slot = 'ready'
+            Remove-Item -LiteralPath (Get-PhoneQueuePath $ctx.SafeId 'wait') -Force -ErrorAction SilentlyContinue   # Claude got past it
+        }
+        $plain = foreach ($block in @($blocks)) {
+            if ($null -ne $block) { [ordered]@{ Heading = [string]$block.Heading; Lines = @($block.Lines); Caption = [string]$block.Caption } }
+        }
+        Write-JsonFile (Get-PhoneQueuePath $ctx.SafeId $slot) ([ordered]@{
+            sessionId = $ctx.SafeId; chatName = $ctx.ChatName; kind = $kind; body = $body; blocks = @($plain); tool = $tool
+            createdAt = [DateTime]::UtcNow.ToString('o'); timedOut = $false
+        })
+        Write-ActivityLog ('PHONE | queued | {0} | {1}' -f $kind, $ctx.ChatName)
+        Start-PhoneWatch
+    } catch { Write-ErrorLog ('phone push not queued: ' + (Format-ErrorRecord $_)) }
 }
 
 # The chat was handled at the laptop (you replied, answered, switched to it): nothing to push.
@@ -144,11 +147,11 @@ function Test-UserAway {
 # Handled at the laptop: none of the chat's toasts is left (you clicked or dismissed it), none
 # waits for the unlock, and no hook waits for a click. A question/permission whose toast timed
 # out is still open: Claude waits in the terminal.
-function Test-PhoneEntryHandled($entry) {
+function Test-PhoneEntryHandled($entry, $toasts) {
     if ($entry.timedOut -eq $true) { return $false }
     $safeId = [string]$entry.sessionId
     $group = Get-SessionGroup $safeId
-    if (@(Get-OurToasts | Where-Object { $_.Group -eq $group }).Count) { return $false }
+    if (@($toasts | Where-Object { $_.Group -eq $group }).Count) { return $false }
     if (@(Get-ChildItem -LiteralPath $script:StateDir -Filter ($safeId + '.away*.json') -ErrorAction SilentlyContinue).Count) { return $false }
     if (Test-Path -LiteralPath (Join-Path $script:StateDir ($safeId + '.session.json'))) { return $false }
     return $true
@@ -212,41 +215,74 @@ function Send-PhonePush($entry) {
     }
 }
 
+# The watcher's clock. Tests make it jump ahead (CLAUDE_TOAST_FAKE_CLOCK), as after a sleep.
+function Get-WatchNow {
+    $now = [DateTime]::UtcNow
+    if ($env:CLAUDE_TOAST_FAKE_CLOCK) {
+        try { $now = $now.AddSeconds([double]([System.IO.File]::ReadAllText($env:CLAUDE_TOAST_FAKE_CLOCK).Trim())) } catch { }
+    }
+    return $now
+}
+
+# Runs while anything is queued (entries expire after 60 min, so it always ends). Once a second:
+#   * phone pushes turned off -> drop everything
+#   * the laptop slept (the clock jumped) -> drop what was queued before: you just came back
+#   * handled at the laptop (two rounds in a row: hand-overs between hooks and watchers leave
+#     a moment with no toast and no marker) -> drop
+#   * you were away, then back before delaySeconds (e.g. unlocked) -> drop ("you came back")
+#   * delaySeconds old and you are away -> push (unless that chat has Remote Control on)
 function Invoke-PhoneWatch {
     $mutex = New-Object System.Threading.Mutex($false, (Get-PhoneWatchMutexName))
     $owned = $false
     try { $owned = $mutex.WaitOne(3000) } catch [System.Threading.AbandonedMutexException] { $owned = $true }
     if (-not $owned) { $mutex.Dispose(); return }      # another watcher runs and sees the queue
     try {
-        $until = [DateTime]::UtcNow.AddMinutes(61)
-        while ([DateTime]::UtcNow -lt $until) {
-            Update-Config
-            $entries = @(Get-PhoneEntries)
-            if (-not $entries.Count) { break }
-            $now = [DateTime]::UtcNow
-            $delay = [double](Get-ConfigValue 'ntfy.delaySeconds' 30)
-            $away = $null                               # looked up once a round, only when needed
-            foreach ($e in $entries) {
-                $chat = [string]$e.Entry.chatName
-                $age = ($now - $e.Created).TotalSeconds
-                if ($age -ge 3600) {
+        $seenAway = @{}; $handledOnce = @{}
+        $prevStart = $null; $roundSeconds = 0
+        while ($true) {
+            $start = Get-WatchNow
+            $clock = [System.Diagnostics.Stopwatch]::StartNew()
+            # Wall clock moved far more than this loop did: the laptop slept in between.
+            $slept = ($null -ne $prevStart) -and ((($start - $prevStart).TotalSeconds - $roundSeconds) -gt 15)
+            try {
+                Update-Config
+                $entries = @(Get-PhoneEntries)
+                if (-not $entries.Count) { break }
+                $enabled = (Get-ConfigValue 'ntfy.enabled' $false) -eq $true
+                $delay = [double](Get-ConfigValue 'ntfy.delaySeconds' 30)
+                $away = Test-UserAway
+                $toasts = @(Get-OurToasts)
+                foreach ($e in $entries) {
+                    $chat = [string]$e.Entry.chatName
+                    $key = '{0}|{1}' -f $e.Path, $e.Entry.createdAt
+                    $age = ($start - $e.Created).TotalSeconds
+                    $drop = ''
+                    if (-not $enabled) { $drop = 'phone notifications are off' }
+                    elseif ($slept) { $drop = 'laptop slept' }
+                    elseif ($age -ge 3600) { $drop = 'nobody away within 60 min' }
+                    elseif (Test-PhoneEntryHandled $e.Entry $toasts) {
+                        if (-not $handledOnce[$key]) { $handledOnce[$key] = $true; continue }
+                        $drop = 'handled at the laptop'
+                    } else { $handledOnce.Remove($key) }
+                    if (-not $drop -and $age -lt $delay) {
+                        if ($away) { $seenAway[$key] = $true; continue }
+                        if (-not $seenAway[$key]) { continue }
+                        $drop = 'you came back'
+                    }
+                    if ($drop) {
+                        Remove-Item -LiteralPath $e.Path -Force -ErrorAction SilentlyContinue
+                        Write-ActivityLog "PHONE | dropped - $drop | $chat"; continue
+                    }
+                    if (-not $away) { continue }                # waits until you leave (or 60 min)
                     Remove-Item -LiteralPath $e.Path -Force -ErrorAction SilentlyContinue
-                    Write-ActivityLog "PHONE | dropped - nobody away within 60 min | $chat"; continue
+                    # Remote Control on: that chat is in the Claude app on your phone already.
+                    if ((Get-ConfigValue 'ntfy.skipWhenRemoteControl' $true) -eq $true -and (Get-RemoteControlState ([string]$e.Entry.sessionId)) -eq 'on') {
+                        Write-ActivityLog "PHONE | skipped - Remote Control is on | $chat"; continue
+                    }
+                    Send-PhonePush $e.Entry
                 }
-                if (Test-PhoneEntryHandled $e.Entry) {
-                    Remove-Item -LiteralPath $e.Path -Force -ErrorAction SilentlyContinue
-                    Write-ActivityLog "PHONE | dropped - handled at the laptop | $chat"; continue
-                }
-                if ($age -lt $delay) { continue }
-                if ($null -eq $away) { $away = Test-UserAway }
-                if (-not $away) { continue }
-                Remove-Item -LiteralPath $e.Path -Force -ErrorAction SilentlyContinue
-                # Remote Control on: that chat is in the Claude app on your phone already.
-                if ((Get-ConfigValue 'ntfy.skipWhenRemoteControl' $true) -eq $true -and (Get-RemoteControlState ([string]$e.Entry.sessionId)) -eq 'on') {
-                    Write-ActivityLog "PHONE | skipped - Remote Control is on | $chat"; continue
-                }
-                Send-PhonePush $e.Entry
-            }
+            } catch { Write-ErrorLog ('phone watcher: ' + (Format-ErrorRecord $_)) }   # keep going
+            $prevStart = $start; $roundSeconds = $clock.Elapsed.TotalSeconds
             Start-Sleep -Milliseconds 1000
         }
     } finally {

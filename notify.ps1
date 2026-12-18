@@ -1314,7 +1314,8 @@ function Invoke-SetupEvent {
     }
 }
 
-. (Join-Path $script:Root 'lib\phone.ps1')
+# Phone pushes. A missing or broken file must not break the hook contract: log it, carry on.
+try { . (Join-Path $script:Root 'lib\phone.ps1') } catch { Write-ErrorLog ('lib\phone.ps1 not loaded: ' + (Format-ErrorRecord $_)) }
 
 function Invoke-Main {
     $script:Config = Read-Config

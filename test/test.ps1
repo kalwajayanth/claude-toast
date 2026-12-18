@@ -48,6 +48,9 @@ $configs = @{
     phoneslow   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 3 } }'
     phonedetails = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1, "includeDetails": true } }'
     phonerc     = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1, "skipWhenRemoteControl": false } }'
+    phonewait   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 10 } }'
+    phonelive   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 3 } }'   # case 38 rewrites it
+    phoneoff    = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": false, "topic": "test", "delaySeconds": 3 } }'
     phonedown   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1, "server": "http://127.0.0.1:9" } }'
 }
 foreach ($k in $configs.Keys) { [System.IO.File]::WriteAllText((Join-Path $cfgDir "$k.json"), $configs[$k], $utf8) }
@@ -56,6 +59,7 @@ $fakeLock  = Join-Path $cfgDir 'fake-lock'
 $fakeWatch = Join-Path $cfgDir 'fake-watch'
 $fakeNtfy  = Join-Path $cfgDir 'fake-ntfy.jsonl'     # phone pushes land here, one JSON per line
 $fakeIdle  = Join-Path $cfgDir 'fake-idle'           # seconds since your last mouse/keyboard input
+$fakeClock = Join-Path $cfgDir 'fake-clock'          # seconds the phone watcher's clock jumps ahead (laptop slept)
 $fakeSessions = Join-Path $cfgDir 'sessions'         # stands in for ~\.claude\sessions (Remote Control status)
 Remove-Item $fakeLock, $fakeWatch -Force -ErrorAction SilentlyContinue
 
@@ -160,20 +164,26 @@ $cases = @(
        What = 'you reply in that chat within delaySeconds -> no phone push'
        Clicks = @('queued', 'hook 09-prompt-submit.json prompt', 'nopush 5') }
     @{ Id = '33'; File = '08-stop.json'; Event = 'stop'; Config = 'phoneslow';    Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'you unlock within delaySeconds -> no phone push'
-       Clicks = @('wait 1', 'unlockonly', 'nopush 5') }
+       What = 'you unlock within delaySeconds, lock again later -> no phone push (you came back)'
+       Clicks = @('queued', 'wait 1', 'unlockonly', 'wait 4', 'lockonly', 'nopush 4'); ExpectLog = 'PHONE \| dropped - you came back' }
     @{ Id = '34'; File = '08-stop.json'; Event = 'stop'; Config = 'phonedetails'; Expect = 'SHOWN'; LockedAtStart = $true
        What = 'includeDetails (own server) -> the push has the start of the reply'
        Clicks = @('pushes 1 TokenVerifier') }
     @{ Id = '35'; File = '08-stop.json'; Event = 'stop'; Config = 'phoneslow';    Expect = 'SHOWN'; LockedAtStart = $true
        What = 'entry older than 60 min (laptop slept) -> dropped, no push'
        Clicks = @('agequeue 61', 'nopush 5'); ExpectLog = 'PHONE \| dropped - nobody away within 60 min' }
+    @{ Id = '35b'; File = '08-stop.json'; Event = 'stop'; Config = 'phonewait';   Expect = 'SHOWN'; LockedAtStart = $true
+       What = 'laptop sleeps with a push queued (clock jumps 10 min) -> dropped on wake, no push'
+       Clicks = @('queued', 'watcherup', 'clockjump 600', 'nopush 5'); ExpectLog = 'PHONE \| dropped - laptop slept' }
     @{ Id = '36'; File = '08-stop.json'; Event = 'stop'; Config = 'phonedown';    Expect = 'SHOWN'; LockedAtStart = $true
        What = 'ntfy server unreachable -> one error, no hang, no retry'
        NoFakeNtfy = $true; Clicks = @('wait 6'); AllowError = 'ntfy failed'; ExpectLog = 'PHONE \| send failed \|' }
     @{ Id = '37'; File = '08-stop.json'; Event = 'stop'; Config = 'phoneslow';    Expect = 'SHOWN'
        What = 'toast dismissed at the laptop, then you walk away -> no phone push'
        Clicks = @('queued', 'dismiss', 'idle 400', 'nopush 6'); ExpectLog = 'PHONE \| dropped - handled at the laptop' }
+    @{ Id = '38'; File = '08-stop.json'; Event = 'stop'; Config = 'phonelive';    Expect = 'SHOWN'; LockedAtStart = $true
+       What = 'phone pushes turned off while one is queued -> not sent'
+       Clicks = @('queued', 'setconfig phonelive phoneoff', 'nopush 6'); ExpectLog = 'PHONE \| dropped - phone notifications are off' }
 )
 if ($Only) { $cases = @($cases | Where-Object { $_.Id -like "$Only*" }) }
 
@@ -204,6 +214,7 @@ function Start-Notify([string]$event, [byte[]]$stdin, [string]$configName, [stri
     $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_WATCH'] = $fakeWatch
     $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_IDLE'] = $fakeIdle
     $psi.EnvironmentVariables['CLAUDE_TOAST_SESSIONS_DIR'] = $fakeSessions
+    $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_CLOCK'] = $fakeClock
     if (-not $script:NoFakeNtfy) { $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_NTFY'] = $fakeNtfy }
     $proc = [System.Diagnostics.Process]::Start($psi)
     $proc.StandardInput.BaseStream.Write($stdin, 0, $stdin.Length)
@@ -264,6 +275,15 @@ function Send-Click([string]$sessionId, [string]$spec) {
         $script:ExtraSessions += ($text | ConvertFrom-Json).session_id
         return
     }
+    if ($action -eq 'watcherup') {
+        # The phone watcher is running and has done at least one round.
+        $m = $null
+        for ($i = 0; $i -lt 100 -and -not [System.Threading.Mutex]::TryOpenExisting('Local\claude-toast-phonewatch-test', [ref]$m); $i++) { Start-Sleep -Milliseconds 100 }
+        if (-not $m) { throw 'phone watcher never started' }
+        $m.Dispose(); Start-Sleep -Milliseconds 1500
+        return
+    }
+    if ($action -eq 'clockjump') { [System.IO.File]::WriteAllText($fakeClock, $q); return }
     if ($action -eq 'rcsession') {
         # Claude Code's status file for session $q: Remote Control on / off, or left by a Claude
         # that has exited (stale: same PID, other start time).
@@ -403,7 +423,7 @@ foreach ($case in $cases) {
     $script:ReshowMs = -1
     $script:NoFakeNtfy = [bool]$case.NoFakeNtfy
     $script:ExtraSessions = @()
-    Remove-Item -LiteralPath $fakeNtfy, $fakeIdle -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $fakeNtfy, $fakeIdle, $fakeClock -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $fakeSessions) { Remove-Item -LiteralPath $fakeSessions -Recurse -Force }
     $null = New-Item -ItemType Directory -Path $fakeSessions -Force
     if ($case.Config -like 'phone*') {

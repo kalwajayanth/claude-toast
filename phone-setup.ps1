@@ -17,7 +17,7 @@
 #>
 param(
     [string]$DataDir,                       # plugin: its data folder; by hand: empty = this folder
-    [string]$Server = 'https://ntfy.sh',
+    [string]$Server,                        # default: the server you set up before, else ntfy.sh
     [string]$Token,
     [string]$Topic,
     [switch]$NoTestPush
@@ -27,7 +27,6 @@ $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $dir  = if ($DataDir) { $DataDir.TrimEnd('\', '/') } else { $PSScriptRoot }
 $path = Join-Path $dir 'config.json'
-$Server = $Server.TrimEnd('/')
 
 # Your copy of config.json; the first time, the defaults shipped with claude-toast.
 if (-not (Test-Path -LiteralPath $path)) {
@@ -43,6 +42,10 @@ function Set-Setting($object, [string]$name, $value) {
 
 if (-not $config.PSObject.Properties['ntfy'] -or $null -eq $config.ntfy) { Set-Setting $config 'ntfy' ([pscustomobject]@{}) }
 $ntfy = $config.ntfy
+$oldServer = ([string]$ntfy.server).TrimEnd('/')
+if (-not $Server) { $Server = if ($oldServer) { $oldServer } else { 'https://ntfy.sh' } }
+$Server = $Server.TrimEnd('/')
+$serverChanged = $oldServer -and $oldServer -ne $Server
 if (-not $Topic) { $Topic = [string]$ntfy.topic }
 if (-not $Topic) {
     # Hard to guess: on ntfy.sh anyone who knows the topic can read it.
@@ -56,7 +59,9 @@ Set-Setting $ntfy 'enabled' $true
 Set-Setting $ntfy 'server' $Server
 Set-Setting $ntfy 'topic' $Topic
 if ($Token) { Set-Setting $ntfy 'token' $Token }
-if (-not $ntfy.PSObject.Properties['includeDetails']) { Set-Setting $ntfy 'includeDetails' $ownServer }
+elseif ($serverChanged) { Set-Setting $ntfy 'token' '' }          # never send one server's token to another
+# Full text only on your own server: decided again whenever the server changes.
+if ($serverChanged -or -not $ntfy.PSObject.Properties['includeDetails']) { Set-Setting $ntfy 'includeDetails' $ownServer }
 [System.IO.File]::WriteAllText($path, ($config | ConvertTo-Json -Depth 10), $utf8)
 
 Write-Output "Phone notifications are on ($path)."

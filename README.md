@@ -318,11 +318,13 @@ can't be read, the push goes out.
    `powershell -NoProfile -ExecutionPolicy Bypass -File .\phone-setup.ps1`). It picks a random
    topic, tells you how to subscribe, and sends a test push. **Topics on ntfy.sh are public** —
    the name is the only secret — so these pushes carry short text only ("Claude finished",
-   "Claude needs your permission - Bash").
+   "Claude needs your permission - Bash"), titled with the chat name.
 2. **Your own ntfy server** (e.g. a homelab reached over Tailscale):
-   `phone-setup.ps1 -Server https://ntfy.your-server -Token <access token>` (or pass the same
-   arguments to the slash command). Pushes then carry the full text (`includeDetails`). Your
-   phone needs to reach the server (Tailscale on).
+   `phone-setup.ps1 -Server https://ntfy.your-server -Token <access token>`. Run that in your own
+   terminal, not through Claude: a token passed to the slash command ends up in the chat history.
+   Pushes then carry the full text (`includeDetails`). Your phone needs to reach the server
+   (Tailscale on). Running setup again keeps your server and token; switching servers drops the
+   old token.
 
 Installed by hand, the settings land in `config.json` next to the scripts — don't commit your
 topic or token to a public repo.

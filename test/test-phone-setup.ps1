@@ -104,6 +104,28 @@ try {
 } catch { $problems += $_.Exception.Message }
 Write-Result 'S5' 'test push sent and reported' $problems
 
+# S6: own server set up, then run again without arguments -> stays on your server, token kept.
+Reset-Work
+$problems = @()
+try {
+    $null = Invoke-Setup '-Server https://ntfy.example.ts.net -Token tk_test -NoTestPush'
+    $null = Invoke-Setup '-NoTestPush'
+    $c = Get-Config
+    if ($c.ntfy.server -ne 'https://ntfy.example.ts.net') { $problems += "server switched to '$($c.ntfy.server)' (your token would go there)" }
+    if ($c.ntfy.token -ne 'tk_test') { $problems += 'token lost' }
+} catch { $problems += $_.Exception.Message }
+Write-Result 'S6' 'second run without -Server stays on your own server' $problems
+
+# S7: switching from your own server to ntfy.sh -> token removed, full text off.
+$problems = @()
+try {
+    $null = Invoke-Setup '-Server https://ntfy.sh -NoTestPush'
+    $c = Get-Config
+    if ($c.ntfy.token) { $problems += 'own-server token kept for ntfy.sh' }
+    if ($c.ntfy.includeDetails -ne $false) { $problems += 'includeDetails still on for public ntfy.sh' }
+} catch { $problems += $_.Exception.Message }
+Write-Result 'S7' 'switch to ntfy.sh drops the token and full text' $problems
+
 Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ''
 if ($failures) { Write-Host "$failures case(s) failed." -ForegroundColor Red; exit 1 }
