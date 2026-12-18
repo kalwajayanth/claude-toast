@@ -42,6 +42,7 @@ $configs = @{
     locked      = '{ "interactive": { "enabled": true, "timeoutSeconds": 30, "lockedTimeoutSeconds": 1, "skipWhenWatching": false } }'
     lockfast    = '{ "lockScreenSeconds": 2, "interactive": { "enabled": false, "skipWhenWatching": false } }'
     watchclear  = '{ "interactive": { "enabled": false, "skipWhenWatching": true } }'
+    live        = '{ "interactive": { "enabled": false, "skipWhenWatching": false } }'   # case 25 rewrites it
 }
 foreach ($k in $configs.Keys) { [System.IO.File]::WriteAllText((Join-Path $cfgDir "$k.json"), $configs[$k], $utf8) }
 # Files that make notify.ps1 believe the screen is locked / you are looking at the chat (tests only).
@@ -120,6 +121,10 @@ $cases = @(
        What = '"Response ready" is up, you switch to that chat''s terminal tab yourself -> the toast goes away'
        FreshLockWatch = $true; Clicks = @('settle', 'watchonly', 'gone 3')
        ExpectLog = '(?s)\] SHOWN \|.*CLEARED \| you switched to this chat - 1 toast\(s\) removed' }
+    @{ Id = '25'; File = '08-stop.json';                 Event = 'stop';         Config = 'live';        Expect = 'SHOWN'
+       What = 'config.json changes while the hidden watcher runs -> it uses the new settings without a restart'
+       FreshLockWatch = $true; Clicks = @('settle', 'watchonly', 'still 3', 'setconfig live watchclear', 'gone 5')
+       ExpectLog = '(?s)\] SHOWN \|.*CONFIG \| config.json changed - settings reloaded.*CLEARED \| you switched to this chat - 1 toast\(s\) removed' }
 )
 if ($Only) { $cases = @($cases | Where-Object { $_.Id -like "$Only*" }) }
 
@@ -178,6 +183,19 @@ function Send-Click([string]$sessionId, [string]$spec) {
     }
     if ($action -eq 'lockonly') { [System.IO.File]::WriteAllText($fakeLock, 'x'); return }
     if ($action -eq 'watchonly') { [System.IO.File]::WriteAllText($fakeWatch, 'x'); return }      # you switch to the chat
+    if ($action -eq 'setconfig') {
+        # You edit config.json: "setconfig <config> <other>" gives <config> the settings of <other>.
+        [System.IO.File]::WriteAllText((Join-Path $cfgDir "$q.json"), $configs[$o], $utf8)
+        return
+    }
+    if ($action -eq 'still') {
+        # The chat's toast must still be up after $q seconds.
+        Start-Sleep -Milliseconds ([int]([double]$q * 1000))
+        $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        $aumid = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        if (-not @([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($aumid) | Where-Object { $_.Group -eq "ct-$sessionId" }).Count) { throw "toast gone within $q s - it should have stayed" }
+        return
+    }
     if ($action -eq 'gone') {
         # The chat's toasts must leave the notification list (= the lock screen) within $q seconds.
         $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
@@ -343,7 +361,7 @@ foreach ($case in $cases) {
     Write-Host ('       {0}' -f $case.What)
     if ($case.MaxReshowMs -and $script:ReshowMs -ge 0) { Write-Host "       re-pop after unlock: $($script:ReshowMs) ms" }
     foreach ($line in ($did -split "`r?`n")) {
-        if ($line -match '\] (SHOWN|SKIPPED|RESULT|CLICK|STALE|TERMINAL|CLEARED|RESHOWN|MOVED|AWAY|LOCKSCREEN) \| (.*)$') {
+        if ($line -match '\] (SHOWN|SKIPPED|RESULT|CLICK|STALE|TERMINAL|CLEARED|RESHOWN|MOVED|AWAY|LOCKSCREEN|CONFIG) \| (.*)$') {
             $kind = $Matches[1]; $rest = $Matches[2]
             if ($kind -eq 'SHOWN') {
                 $f = $rest -split ' \| '

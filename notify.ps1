@@ -87,14 +87,27 @@ function Format-ErrorRecord($err) {
 
 # ------------------------------------------------------------------ config
 
-function Read-Config {
+function Get-ConfigPath {
     $path = $env:CLAUDE_TOAST_CONFIG          # override, used by tests
     if (-not $path) {
         # Plugin: your copy in the data folder; until it exists, the defaults shipped with the plugin.
         $path = Join-Path $script:DataDir 'config.json'
         if (-not (Test-Path -LiteralPath $path)) { $path = Join-Path $script:Root 'config.json' }
     }
-    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    return $path
+}
+
+# Which file, and when it was last changed: '' if there is none.
+function Get-ConfigStamp([string]$path) {
+    $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    if (-not $file) { return '' }
+    return ('{0}|{1}|{2}' -f $path, $file.LastWriteTimeUtc.Ticks, $file.Length)
+}
+
+function Read-Config {
+    $path = Get-ConfigPath
+    $script:ConfigStamp = Get-ConfigStamp $path
+    if (-not $script:ConfigStamp) { return $null }
     try {
         $raw = [System.IO.File]::ReadAllText($path, $script:Utf8)
         return ConvertFrom-Json -InputObject $raw.TrimStart([char]0xFEFF)
@@ -103,6 +116,33 @@ function Read-Config {
         return $null
     }
 }
+
+function Set-DebugOn { $script:DebugOn = ($env:CLAUDE_TOAST_DEBUG -eq '1') -or ((Get-ConfigValue 'debug' $false) -eq $true) }
+
+# For the hidden watchers, which run for minutes or hours: pick up changes to config.json
+# (looked at every 2 s at most). A file that doesn't parse (e.g. half saved) keeps the old settings.
+function Update-Config {
+    $now = [DateTime]::UtcNow
+    if (($now - $script:ConfigCheckedAt).TotalSeconds -lt 2) { return }
+    $script:ConfigCheckedAt = $now
+    $path = Get-ConfigPath
+    $stamp = Get-ConfigStamp $path
+    if ($stamp -eq $script:ConfigStamp) { return }
+    $script:ConfigStamp = $stamp
+    if (-not $stamp) { $script:Config = $null }
+    else {
+        try {
+            $raw = [System.IO.File]::ReadAllText($path, $script:Utf8)
+            $script:Config = ConvertFrom-Json -InputObject $raw.TrimStart([char]0xFEFF)
+        } catch {
+            Write-ErrorLog ('changed config.json not read, keeping the previous settings: ' + (Format-ErrorRecord $_))
+            return
+        }
+    }
+    Set-DebugOn
+    Write-ActivityLog 'CONFIG | config.json changed - settings reloaded'
+}
+$script:ConfigStamp = ''; $script:ConfigCheckedAt = [DateTime]::UtcNow
 
 # Get-ConfigValue 'sounds.question' 'default'  -> nested lookup with a fallback.
 function Get-ConfigValue([string]$path, $default) {
@@ -767,6 +807,7 @@ function Invoke-UnlockWatch([string]$safeId, [string]$tag) {
     $until = [DateTime]::Parse([string]$away.until, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
     while ($true) {
         Start-Sleep -Milliseconds 250
+        Update-Config            # shown with the settings of the moment you unlock (sounds etc.)
         $now = Read-AwayFile $path
         if ($now -eq 'busy') { continue }
         if ($null -eq $now -or $now.id -ne $away.id) { Write-ActivityLog 'AWAY | cancelled (you replied, or a newer prompt came)'; return }
@@ -911,6 +952,11 @@ function Invoke-LockWatch {
         while ([DateTime]::UtcNow -lt $until) {
             Start-Sleep -Milliseconds 500
             $now = [DateTime]::UtcNow
+            # config.json may have changed since this watcher started. With both settings off it
+            # idles until no toast is left (turning one back on takes effect right away).
+            Update-Config
+            $lockSeconds = [double](Get-ConfigValue 'lockScreenSeconds' 10)
+            $clearWatched = (Get-ConfigValue 'interactive.skipWhenWatching' $true) -eq $true
             if ($lockSeconds -gt 0 -and (Test-ScreenLocked)) {
                 if ($null -eq $lockedSince) {
                     $lockedSince = $now
@@ -1292,8 +1338,8 @@ function Invoke-SetupEvent {
 }
 
 function Invoke-Main {
-    $script:Config  = Read-Config
-    $script:DebugOn = ($env:CLAUDE_TOAST_DEBUG -eq '1') -or ((Get-ConfigValue 'debug' $false) -eq $true)
+    $script:Config = Read-Config
+    Set-DebugOn
 
     if ($Event -eq 'setup') { Invoke-SetupEvent; return }
     if ($script:PluginMode -and (Test-Path -LiteralPath (Get-ManualInstallMarker))) { return }

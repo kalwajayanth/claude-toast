@@ -203,6 +203,7 @@ config (with `skipWhenWatching` off); your `config.json` is not used.
 | `22` permission notice while locked | same for the notify-only permission toast |
 | `23` toast already up when you lock | "Response ready" leaves the lock screen after `lockScreenSeconds` (2 s here), pops up again on unlock |
 | `24` you switch to the chat yourself | "Response ready" is removed within 3 s (this case runs with `skipWhenWatching` on) |
+| `25` config changed while a toast is up | the hidden watcher picks up the edited config (`skipWhenWatching` turned on) without a restart |
 
 Options: `-Only 09` runs one case, `-DelaySeconds 0` skips the pauses between cases.
 
@@ -235,7 +236,9 @@ a `settings.json.claude-toast-backup-*` file over `settings.json`.
 ## Configuration — `config.json`
 
 Plugin: your copy in the data folder (see Install). Installed by hand: `config.json` next to the
-scripts.
+scripts. Changes apply right away, also to toasts already on screen: the hidden watchers notice
+an edited file within about 2 s. A half-saved file that isn't valid JSON yet keeps the previous
+settings (and is noted in `logs\error.log`).
 
 ```json
 {
