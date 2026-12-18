@@ -41,6 +41,7 @@ $configs = @{
     watching    = '{ "interactive": { "enabled": true, "timeoutSeconds": 30, "skipWhenWatching": true } }'
     locked      = '{ "interactive": { "enabled": true, "timeoutSeconds": 30, "lockedTimeoutSeconds": 1, "skipWhenWatching": false } }'
     lockfast    = '{ "lockScreenSeconds": 2, "interactive": { "enabled": false, "skipWhenWatching": false } }'
+    watchclear  = '{ "interactive": { "enabled": false, "skipWhenWatching": true } }'
 }
 foreach ($k in $configs.Keys) { [System.IO.File]::WriteAllText((Join-Path $cfgDir "$k.json"), $configs[$k], $utf8) }
 # Files that make notify.ps1 believe the screen is locked / you are looking at the chat (tests only).
@@ -115,6 +116,10 @@ $cases = @(
        What = '"Response ready" already up when you lock -> leaves the lock screen after lockScreenSeconds (2 s here), pops up again on unlock'
        FreshLockWatch = $true; Clicks = @('settle', 'lockonly', 'gone 8', 'awayunlock', 'expires-after 3600'); MaxReshowMs = 600
        ExpectLog = '(?s)LOCKSCREEN \| screen locked for 2 s - removed 1 toast.*RESHOWN \| screen unlocked - the toast pops up again.*\] SHOWN \|' }
+    @{ Id = '24'; File = '08-stop.json';                 Event = 'stop';         Config = 'watchclear';  Expect = 'SHOWN'
+       What = '"Response ready" is up, you switch to that chat''s terminal tab yourself -> the toast goes away'
+       FreshLockWatch = $true; Clicks = @('settle', 'watchonly', 'gone 3')
+       ExpectLog = '(?s)\] SHOWN \|.*CLEARED \| you switched to this chat - 1 toast\(s\) removed' }
 )
 if ($Only) { $cases = @($cases | Where-Object { $_.Id -like "$Only*" }) }
 
@@ -172,13 +177,14 @@ function Send-Click([string]$sessionId, [string]$spec) {
         return
     }
     if ($action -eq 'lockonly') { [System.IO.File]::WriteAllText($fakeLock, 'x'); return }
+    if ($action -eq 'watchonly') { [System.IO.File]::WriteAllText($fakeWatch, 'x'); return }      # you switch to the chat
     if ($action -eq 'gone') {
         # The chat's toasts must leave the notification list (= the lock screen) within $q seconds.
         $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
         $aumid = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         while (@([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($aumid) | Where-Object { $_.Group -eq "ct-$sessionId" }).Count) {
-            if ($sw.Elapsed.TotalSeconds -gt [double]$q) { throw "toast still on the lock screen after $q s" }
+            if ($sw.Elapsed.TotalSeconds -gt [double]$q) { throw "toast still up after $q s" }
             Start-Sleep -Milliseconds 100
         }
         return
@@ -261,8 +267,13 @@ foreach ($case in $cases) {
     $script:ReshowMs = -1
     if ($case.FreshLockWatch) {
         # One lock watcher at a time: let the previous case's watcher (its own config) quit first.
-        $m = $null
-        for ($i = 0; $i -lt 100 -and [System.Threading.Mutex]::TryOpenExisting('Local\claude-toast-lockwatch-test', [ref]$m); $i++) { $m.Dispose(); Start-Sleep -Milliseconds 100 }
+        # One may still be starting up (a toast re-shown at the end of the last case), so wait
+        # until there has been none for 2.5 s in a row.
+        $m = $null; $free = 0
+        for ($i = 0; $i -lt 200 -and $free -lt 25; $i++) {
+            if ([System.Threading.Mutex]::TryOpenExisting('Local\claude-toast-lockwatch-test', [ref]$m)) { $m.Dispose(); $free = 0 } else { $free++ }
+            Start-Sleep -Milliseconds 100
+        }
     }
     if ($case.LockedAtStart) { [System.IO.File]::WriteAllText($fakeLock, 'x') }
     $watch = [System.Diagnostics.Stopwatch]::StartNew()

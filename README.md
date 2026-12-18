@@ -39,6 +39,10 @@ registration (it uses PowerShell's own AppUserModelID).
   there is no toast and nothing waits — you just answer in the terminal as usual.
   (`interactive.skipWhenWatching`; it matches the tab title Claude Code sets, which contains the
   chat name.)
+* **Gone once you look:** if a toast is up and you switch to that chat's terminal tab yourself
+  (not via the toast), its toasts go away within about a second. Questions and permissions
+  still waiting for a click move to the terminal, as before. Same setting, same Windows
+  Terminal check.
 * Claude Code's "Claude is waiting for your input" reminders (`idle_prompt`) are ignored — you
   get one "Response ready" toast per reply instead.
 
@@ -76,7 +80,8 @@ old (`dedupeSeconds`).
   arrive while you're locked, and ones that were still up when you locked. Each pops up again
   the moment you unlock — "Response ready" and notices included (replying in that chat first
   cancels it). While a toast is up, a small hidden watcher (`notify.ps1 -Event lockwatch`,
-  ~0.5% of one core) waits for you to lock; it quits once no claude-toast toast is left.
+  ~0.5% of one core) waits for you to lock, and also clears a chat's toasts once you switch to
+  its terminal tab; it quits once no claude-toast toast is left.
 * **Several questions** — one toast per question; the next slides in after you answer. When all
   are answered, Claude Code gets the answers and the terminal question never appears.
   **Terminal** on any of them sends the whole set to the terminal (Claude Code takes the answers
@@ -197,6 +202,7 @@ config (with `skipWhenWatching` off); your `config.json` is not used.
 | `21` finished while locked | "Response ready" expires within 10 s on the lock screen, pops up again within 0.6 s of unlocking and then stays |
 | `22` permission notice while locked | same for the notify-only permission toast |
 | `23` toast already up when you lock | "Response ready" leaves the lock screen after `lockScreenSeconds` (2 s here), pops up again on unlock |
+| `24` you switch to the chat yourself | "Response ready" is removed within 3 s (this case runs with `skipWhenWatching` on) |
 
 Options: `-Only 09` runs one case, `-DelaySeconds 0` skips the pauses between cases.
 

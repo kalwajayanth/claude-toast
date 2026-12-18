@@ -353,8 +353,10 @@ function Send-ToastXml([string]$xml, [string]$tag, [string]$group, $data) {
         Write-ActivityLog ('LOCKSCREEN | screen locked - this toast is removed after {0} s' -f $lockSeconds)
     }
     [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($script:AppId).Show($toast)
-    # Up on screen now: if you lock while it's still there, take it off the lock screen in time.
-    if ($lockSeconds -gt 0 -and -not $locked) {
+    # Up on screen now: the watcher takes it off the lock screen in time if you lock, and away
+    # once you switch to its chat's terminal tab.
+    $clearWatched = (Get-ConfigValue 'interactive.skipWhenWatching' $true) -eq $true
+    if (-not $locked -and ($lockSeconds -gt 0 -or $clearWatched)) {
         try { Start-LockWatch } catch { Write-ErrorLog ('lock watcher failed: ' + (Format-ErrorRecord $_)) }
     }
 }
@@ -515,8 +517,7 @@ function Write-FocusInfo($ctx) {
 function Test-WatchingChat([string]$chatName) {
     if ((Get-ConfigValue 'interactive.skipWhenWatching' $true) -ne $true) { return $false }
     if ($env:CLAUDE_TOAST_FAKE_WATCH) { return (Test-Path -LiteralPath $env:CLAUDE_TOAST_FAKE_WATCH) }  # tests only
-    $name = ([string]$chatName).TrimEnd([char]0x2026).Trim()
-    if (-not $name) { return $false }
+    if (-not (Get-ChatMatchName $chatName)) { return $false }
     try {
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
         $A = [System.Windows.Automation.AutomationElement]
@@ -531,15 +532,29 @@ function Test-WatchingChat([string]$chatName) {
             $window = $parent
         }
         if ($window.Current.ClassName -ne 'CASCADIA_HOSTING_WINDOW_CLASS') { return $false }
-        $isTab = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
-        foreach ($tab in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $isTab)) {
-            if (([string]$tab.Current.Name).Contains($name)) {
-                $selection = $tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
-                if ($selection.Current.IsSelected) { return $true }
-            }
-        }
+        return (Test-ChatInTabs $chatName @(Get-SelectedTabNames $window))
     } catch { }
     return $false
+}
+
+# The part of the chat name to look for in tab titles (Claude Code may cut it short with "…").
+function Get-ChatMatchName([string]$chatName) { return ([string]$chatName).TrimEnd([char]0x2026).Trim() }
+
+function Test-ChatInTabs([string]$chatName, [string[]]$tabNames) {
+    $name = Get-ChatMatchName $chatName
+    if (-not $name) { return $false }
+    foreach ($tab in $tabNames) { if ($tab -and $tab.Contains($name)) { return $true } }
+    return $false
+}
+
+# Titles of the selected tab(s) of a Windows Terminal window (UI Automation, ~60 ms).
+function Get-SelectedTabNames($window) {
+    $A = [System.Windows.Automation.AutomationElement]
+    $isTab = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
+    foreach ($tab in $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $isTab)) {
+        $selection = $tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+        if ($selection.Current.IsSelected) { [string]$tab.Current.Name }
+    }
 }
 
 # True while the Windows lock screen is up (it has the keyboard focus).
@@ -783,6 +798,7 @@ function Invoke-UnlockWatch([string]$safeId, [string]$tag) {
 # the lock screen and hands each to an unlock watcher, which shows the same toast again on unlock.
 # Toasts that arrive while locked expire by themselves (Send-ToastXml). A question or permission
 # still waiting for a click is only removed: its waiting hook shows it again on unlock.
+# The same watcher also removes a chat's toasts once you switch to that chat's terminal tab.
 
 function Get-LockWatchMutexName {
     if ($env:CLAUDE_TOAST_FAKE_LOCK) { return 'Local\claude-toast-lockwatch-test' }   # tests: own watcher
@@ -825,9 +841,66 @@ function Hide-LockedToasts($snapshot, [double]$lockSeconds) {
     Write-ActivityLog ('LOCKSCREEN | screen locked for {0} s - removed {1} toast(s); they pop up again when you unlock' -f $lockSeconds, $removed)
 }
 
+# Which window is in front, and its title: a cheap check (Win32), so it can run every second.
+function Initialize-Foreground {
+    if ('ClaudeToastForeground' -as [type]) { return }
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class ClaudeToastForeground {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder text, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int max);
+}
+'@
+}
+
+# Titles of the selected tab(s) when Windows Terminal is the window in front, else none.
+# The tab scan (~60 ms) only runs again when that window or its title changed (switching tabs
+# changes the title), or after 5 s.
+function Get-FrontTabNames {
+    Initialize-Foreground
+    $hwnd = [ClaudeToastForeground]::GetForegroundWindow()
+    $text = New-Object System.Text.StringBuilder 512
+    [void][ClaudeToastForeground]::GetClassName($hwnd, $text, 512)
+    if ($text.ToString() -ne 'CASCADIA_HOSTING_WINDOW_CLASS') { return @() }
+    $null = $text.Clear()
+    [void][ClaudeToastForeground]::GetWindowText($hwnd, $text, 512)
+    $key = '{0}|{1}' -f $hwnd, $text
+    $now = [DateTime]::UtcNow
+    if ($key -ne $script:FrontTabKey -or ($now - $script:FrontTabAt).TotalSeconds -ge 5) {
+        $script:FrontTabNames = @(Get-SelectedTabNames ([System.Windows.Automation.AutomationElement]::FromHandle($hwnd)))
+        $script:FrontTabKey = $key; $script:FrontTabAt = $now
+    }
+    return $script:FrontTabNames
+}
+$script:FrontTabKey = ''; $script:FrontTabAt = [DateTime]::MinValue; $script:FrontTabNames = @()
+
+# You switched to a chat's terminal tab: its toasts are out of date, take them away.
+# A question or permission still waiting for a click is left to its hook, which hands it to the
+# terminal by itself (Wait-NextClick).
+function Clear-WatchedToasts {
+    $fake = [bool]$env:CLAUDE_TOAST_FAKE_WATCH                    # tests only
+    $tabs = if ($fake) { @() } else { @(Get-FrontTabNames) }
+    if (-not $fake -and -not $tabs.Count) { return }              # no terminal in front
+    $toasts = @(Get-OurToasts | Where-Object { $_.Tag -notmatch '^(q\d+|p)-' })
+    if (-not $toasts.Count) { return }
+    $history = [Windows.UI.Notifications.ToastNotificationManager]::History
+    foreach ($group in @($toasts | ForEach-Object { $_.Group } | Select-Object -Unique)) {
+        $chatName = ''
+        try { $chatName = [string]([System.IO.File]::ReadAllText((Join-Path $script:StateDir ($group.Substring(3) + '.focus.json')), $script:Utf8) | ConvertFrom-Json).chatName } catch { }
+        $watching = if ($fake) { Test-Path -LiteralPath $env:CLAUDE_TOAST_FAKE_WATCH } else { Test-ChatInTabs $chatName $tabs }
+        if (-not $watching) { continue }
+        $mine = @($toasts | Where-Object { $_.Group -eq $group })
+        foreach ($toast in $mine) { $history.Remove($toast.Tag, $group, $script:AppId) }
+        Write-ActivityLog ('CLEARED | you switched to this chat - {0} toast(s) removed | {1}' -f $mine.Count, $chatName)
+    }
+}
+
 function Invoke-LockWatch {
     $lockSeconds = [double](Get-ConfigValue 'lockScreenSeconds' 10)
-    if ($lockSeconds -le 0) { return }
+    $clearWatched = (Get-ConfigValue 'interactive.skipWhenWatching' $true) -eq $true
+    if ($lockSeconds -le 0 -and -not $clearWatched) { return }
     $created = $false
     $mutex = New-Object System.Threading.Mutex($true, (Get-LockWatchMutexName), [ref]$created)
     if (-not $created) { $mutex.Dispose(); return }     # another lock watcher is running
@@ -838,7 +911,7 @@ function Invoke-LockWatch {
         while ([DateTime]::UtcNow -lt $until) {
             Start-Sleep -Milliseconds 500
             $now = [DateTime]::UtcNow
-            if (Test-ScreenLocked) {
+            if ($lockSeconds -gt 0 -and (Test-ScreenLocked)) {
                 if ($null -eq $lockedSince) {
                     $lockedSince = $now
                     $snapshot = @(Get-OurToasts | ForEach-Object { [pscustomobject]@{ Group = $_.Group; Tag = $_.Tag; Xml = $_.Content.GetXml() } })
@@ -849,6 +922,9 @@ function Invoke-LockWatch {
                 continue
             }
             $lockedSince = $null; $snapshot = @()
+            if ($clearWatched) {
+                try { Clear-WatchedToasts } catch { Write-ErrorLog ('clearing toasts of the chat you look at failed: ' + (Format-ErrorRecord $_)) }
+            }
             # Nothing of ours left on screen: stop (the next toast starts a new watcher).
             if (($now - $lastLook).TotalSeconds -ge 5) {
                 $lastLook = $now
