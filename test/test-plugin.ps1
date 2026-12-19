@@ -39,6 +39,9 @@ function Invoke-Notify([string]$event, [string]$stdin, [hashtable]$envVars) {
     $psi.RedirectStandardInput = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $psi.EnvironmentVariables['CLAUDE_CONFIG_DIR']  = $cfgHome
     $psi.EnvironmentVariables['CLAUDE_TOAST_DEBUG'] = '1'
+    # Test mode (never "locked": the file doesn't exist): hidden watchers use their own test name
+    # and only touch test toasts, so they can't take the place of your real ones.
+    $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_LOCK'] = Join-Path $work 'fake-lock'
     if ($envVars) { foreach ($k in $envVars.Keys) { $psi.EnvironmentVariables[$k] = $envVars[$k] } }
     $proc = [System.Diagnostics.Process]::Start($psi)
     $bytes = $utf8.GetBytes($stdin)
@@ -46,6 +49,11 @@ function Invoke-Notify([string]$event, [string]$stdin, [hashtable]$envVars) {
     return [pscustomobject]@{ Proc = $proc; Out = $proc.StandardOutput.ReadToEndAsync() }
 }
 function Get-Text([string]$path) { if (Test-Path -LiteralPath $path) { [System.IO.File]::ReadAllText($path, $utf8) } else { '' } }
+function Test-Mutex([string]$name) {
+    $m = $null
+    if ([System.Threading.Mutex]::TryOpenExisting($name, [ref]$m)) { $m.Dispose(); return $true }
+    return $false
+}
 function Report([string]$name, [string[]]$problems) {
     if ($problems.Count) { $script:failures++; Write-Host "[FAIL] $name" -ForegroundColor Red; $problems | ForEach-Object { Write-Host "       !! $_" -ForegroundColor Red } }
     else { Write-Host "[ok  ] $name" -ForegroundColor Green }
@@ -96,6 +104,7 @@ try {
     #     answer.ps1 -DataDir (exactly the command the registry now runs).
     $cfg = '{ "interactive": { "enabled": true, "timeoutSeconds": 30, "skipWhenWatching": false } }'
     [System.IO.File]::WriteAllText($interactiveCfg, $cfg, $utf8)
+    $realWatcherBefore = Test-Mutex 'Local\claude-toast-lockwatch'
     $r = Invoke-Notify 'question' $payload @{ CLAUDE_TOAST_CONFIG = $interactiveCfg }
     $sessionFile = Join-Path $dataDir "state\$session.session.json"
     for ($i = 0; $i -lt 100 -and -not (Test-Path $sessionFile); $i++) { Start-Sleep -Milliseconds 100 }
@@ -112,6 +121,15 @@ try {
     } catch { $p += "stdout is not the answer JSON: '$($r.Out.Result)'" }
     if (Test-Path (Join-Path $root "state\$session.session.json")) { $p += 'state written next to the scripts instead of the data folder' }
     Report 'P4 answer from a toast in plugin mode -> "SQLite"' $p
+
+    # P5: the watcher this test started must not take the place of your real one (one runs at a
+    #     time): it would not know your chats, so their toasts would stay up.
+    $p = @()
+    $log = Join-Path $dataDir 'logs\activity.log'
+    for ($i = 0; $i -lt 100 -and (Get-Text $log) -notmatch 'LOCKWATCH \| started'; $i++) { Start-Sleep -Milliseconds 100 }
+    if ((Get-Text $log) -notmatch 'LOCKWATCH \| started') { $p += 'the test watcher never started' }
+    elseif (-not $realWatcherBefore -and (Test-Mutex 'Local\claude-toast-lockwatch')) { $p += 'the test watcher blocks your real lock watcher' }
+    Report 'P5 the test watcher does not block your real one' $p
     try {
         $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
         [Windows.UI.Notifications.ToastNotificationManager]::History.RemoveGroup("ct-$session", '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe')
@@ -121,6 +139,8 @@ try {
     if ($savedCommand) { Set-ItemProperty -LiteralPath $key -Name '(default)' -Value $savedCommand }
     else { Remove-Item -LiteralPath 'HKCU:\Software\Classes\claude-toast' -Recurse -Force -ErrorAction SilentlyContinue }
     $errors = Get-Text (Join-Path $dataDir 'logs\error.log')
+    # The test toast is gone, so the test watcher quits by itself (within 5 s); then clean up.
+    for ($i = 0; $i -lt 100 -and (Test-Mutex 'Local\claude-toast-lockwatch-test'); $i++) { Start-Sleep -Milliseconds 100 }
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host "`nlink handler restored: $savedCommand" -ForegroundColor DarkGray

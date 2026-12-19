@@ -823,7 +823,8 @@ function Get-LockWatchMutexName {
 
 function Start-LockWatch {
     $mutex = $null
-    if ([System.Threading.Mutex]::TryOpenExisting((Get-LockWatchMutexName), [ref]$mutex)) { $mutex.Dispose(); return }   # already running
+    if ([System.Threading.Mutex]::TryOpenExisting((Get-LockWatchMutexName), [ref]$mutex)) { $mutex.Dispose(); Write-ActivityLog 'LOCKWATCH | already running'; return }
+    Write-ActivityLog 'LOCKWATCH | starting'
     $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
                    '-File', ('"{0}"' -f (Join-Path $script:Root 'notify.ps1')), '-Event', 'lockwatch')
     if ($script:PluginMode) { $arguments += @('-DataDir', ('"{0}"' -f $script:DataDir)) }

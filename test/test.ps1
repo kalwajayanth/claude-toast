@@ -560,6 +560,18 @@ if (-not $Only -or 'phonetest' -like "$Only*") {
     Write-Host ''
 }
 
+# Leave no test toasts behind: an unlock watcher may show one again after its case was cleaned up.
+for ($i = 0; $i -lt 40; $i++) {
+    if (-not @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match '-Event unlock -Session test-' }).Count) { break }
+    Start-Sleep -Milliseconds 250
+}
+try {
+    $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+    $aumid = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+    $history = [Windows.UI.Notifications.ToastNotificationManager]::History
+    foreach ($group in @($history.GetHistory($aumid) | Where-Object { $_.Group -like 'ct-test-*' } | ForEach-Object { $_.Group } | Select-Object -Unique)) { $history.RemoveGroup($group, $aumid) }
+} catch { }
+
 # Remove de-dup markers written by the fake test sessions.
 Get-ChildItem -LiteralPath $stateDir -Filter 'test-*' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 
