@@ -87,6 +87,9 @@ function Format-ErrorRecord($err) {
 
 # ------------------------------------------------------------------ config
 
+# Reading config.json + config.local.json. If this file is missing, the defaults in the code apply.
+try { . (Join-Path $script:Root 'lib\config.ps1') } catch { Write-ErrorLog ('lib\config.ps1 not loaded: ' + (Format-ErrorRecord $_)) }
+
 function Get-ConfigPath {
     $path = $env:CLAUDE_TOAST_CONFIG          # override, used by tests
     if (-not $path) {
@@ -97,30 +100,32 @@ function Get-ConfigPath {
     return $path
 }
 
-# Which file, and when it was last changed: '' if there is none.
+# Which files (config.json, config.local.json), and when they were last changed: '' if there are none.
 function Get-ConfigStamp([string]$path) {
-    $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
-    if (-not $file) { return '' }
-    return ('{0}|{1}|{2}' -f $path, $file.LastWriteTimeUtc.Ticks, $file.Length)
+    $stamps = foreach ($p in $path, (Get-LocalConfigPath $path)) {
+        $file = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+        if ($file) { '{0}|{1}|{2}' -f $p, $file.LastWriteTimeUtc.Ticks, $file.Length }
+    }
+    return (@($stamps) -join '|')
 }
 
 function Read-Config {
-    $path = Get-ConfigPath
-    $script:ConfigStamp = Get-ConfigStamp $path
-    if (-not $script:ConfigStamp) { return $null }
     try {
-        $raw = [System.IO.File]::ReadAllText($path, $script:Utf8)
-        return ConvertFrom-Json -InputObject $raw.TrimStart([char]0xFEFF)
-    } catch {
-        Write-ErrorLog ('config.json ignored: ' + (Format-ErrorRecord $_))
-        return $null
+        $path = Get-ConfigPath
+        $script:ConfigStamp = Get-ConfigStamp $path
+        return (Read-MergedConfig $path)
+    } catch { Write-ErrorLog (Format-ErrorRecord $_) }
+    # One of the two is broken: use the other one.
+    foreach ($p in $path, [System.IO.Path]::ChangeExtension($path, '.local.json')) {
+        try { $config = Read-ConfigFile $p; if ($null -ne $config) { return $config } } catch { }
     }
+    return $null
 }
 
 function Set-DebugOn { $script:DebugOn = ($env:CLAUDE_TOAST_DEBUG -eq '1') -or ((Get-ConfigValue 'debug' $false) -eq $true) }
 
-# For the hidden watchers, which run for minutes or hours: pick up changes to config.json
-# (looked at every 2 s at most). A file that doesn't parse (e.g. half saved) keeps the old settings.
+# For the hidden watchers, which run for minutes or hours: pick up changes to config.json and
+# config.local.json (looked at every 2 s at most). A file that doesn't parse (e.g. half saved) keeps the old settings.
 function Update-Config {
     $now = [DateTime]::UtcNow
     if (($now - $script:ConfigCheckedAt).TotalSeconds -lt 2) { return }
@@ -132,10 +137,9 @@ function Update-Config {
     if (-not $stamp) { $script:Config = $null }
     else {
         try {
-            $raw = [System.IO.File]::ReadAllText($path, $script:Utf8)
-            $script:Config = ConvertFrom-Json -InputObject $raw.TrimStart([char]0xFEFF)
+            $script:Config = Read-MergedConfig $path
         } catch {
-            Write-ErrorLog ('changed config.json not read, keeping the previous settings: ' + (Format-ErrorRecord $_))
+            Write-ErrorLog ('changed settings not read, keeping the previous ones: ' + (Format-ErrorRecord $_))
             return
         }
     }

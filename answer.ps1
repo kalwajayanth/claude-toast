@@ -38,8 +38,8 @@ function Get-DebugOn {
     try {
         $cfgPath = Join-Path $script:DataDir 'config.json'
         if (-not (Test-Path -LiteralPath $cfgPath)) { $cfgPath = Join-Path $PSScriptRoot 'config.json' }
-        $cfg = [System.IO.File]::ReadAllText($cfgPath, $script:Utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
-        return ($cfg.debug -eq $true)
+        . (Join-Path $PSScriptRoot 'lib\config.ps1')
+        return ((Read-MergedConfig $cfgPath).debug -eq $true)
     } catch { return $false }
 }
 

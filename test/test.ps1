@@ -51,8 +51,15 @@ $configs = @{
     phonewait   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 10 } }'
     phonelive   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 3 } }'   # case 38 rewrites it
     phoneoff    = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": false, "topic": "test", "delaySeconds": 3 } }'
+    # Your own settings on top ("<name>.local.json" next to "<name>.json", like config.local.json).
+    phoneoverlay = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": false, "topic": "test", "delaySeconds": 1 } }'
+    'phoneoverlay.local' = '{ "ntfy": { "enabled": true } }'
+    phonelocal  = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 3 } }'      # case 40 adds phonelocal.local.json
+    phonebroken = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1 } }'
+    'phonebroken.local' = '{ "ntfy": '
     phonedown   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1, "server": "http://127.0.0.1:9" } }'
 }
+Remove-Item -Path (Join-Path $cfgDir '*.local.json') -Force -ErrorAction SilentlyContinue      # from an earlier run
 foreach ($k in $configs.Keys) { [System.IO.File]::WriteAllText((Join-Path $cfgDir "$k.json"), $configs[$k], $utf8) }
 # Files that make notify.ps1 believe the screen is locked / you are looking at the chat (tests only).
 $fakeLock  = Join-Path $cfgDir 'fake-lock'
@@ -184,6 +191,15 @@ $cases = @(
     @{ Id = '38'; File = '08-stop.json'; Event = 'stop'; Config = 'phonelive';    Expect = 'SHOWN'; LockedAtStart = $true
        What = 'phone pushes turned off while one is queued -> not sent'
        Clicks = @('queued', 'setconfig phonelive phoneoff', 'nopush 6'); ExpectLog = 'PHONE \| dropped - phone notifications are off' }
+    @{ Id = '39'; File = '08-stop.json'; Event = 'stop'; Config = 'phoneoverlay'; Expect = 'SHOWN'; LockedAtStart = $true
+       What = 'config.local.json turns pushes on, the topic comes from config.json -> push (settings are merged)'
+       Clicks = @('pushes 1 "topic":"test"') }
+    @{ Id = '40'; File = '08-stop.json'; Event = 'stop'; Config = 'phonelocal';   Expect = 'SHOWN'; LockedAtStart = $true
+       What = 'config.local.json appears while the watcher runs -> its settings apply without a restart'
+       Clicks = @('queued', 'setconfig phonelocal.local phoneoff', 'nopush 6'); ExpectLog = 'PHONE \| dropped - phone notifications are off' }
+    @{ Id = '41'; File = '08-stop.json'; Event = 'stop'; Config = 'phonebroken';  Expect = 'SHOWN'; LockedAtStart = $true
+       What = 'broken config.local.json -> logged, config.json still applies'
+       Clicks = @('pushes 1'); AllowError = 'phonebroken\.local\.json ignored'; ExpectError = $true }
 )
 if ($Only) { $cases = @($cases | Where-Object { $_.Id -like "$Only*" }) }
 
@@ -500,6 +516,7 @@ foreach ($case in $cases) {
         if (-not $case.Clicks -and $watch.ElapsedMilliseconds -gt 5000) { $problems += "slow: $($watch.ElapsedMilliseconds) ms" }
         if ($outcome -ne $case.Expect) { $problems += "expected $($case.Expect), got $outcome" }
     }
+    if ($case.ExpectError -and $errors -notmatch $case.AllowError) { $problems += "expected '$($case.AllowError)' in error.log" }
     if ($case.AllowError) { $errors = (@($errors -split "`r?`n") | Where-Object { $_ -and $_ -notmatch $case.AllowError }) -join "`n" }
     if ($case.Expect -ne 'ERROR' -and $errors) { $problems += "error.log: $errors" }
     if ($case.ExpectLog -and $did -notmatch $case.ExpectLog) { $problems += "expected a $($case.ExpectLog) entry in the activity log" }

@@ -3,7 +3,9 @@
   Turns on claude-toast's phone notifications (ntfy) and sends a test push.
 
 .DESCRIPTION
-  Writes the ntfy settings into config.json and keeps every other setting:
+  Writes the ntfy settings and keeps every other setting. Installed by hand they go to
+  config.local.json (your own settings, never in git), as a plugin to the config.json in its
+  data folder:
     * ntfy.sh (default): a new random topic. Topics on ntfy.sh are public, so the name is the
       only secret, and pushes carry short text only (includeDetails false).
     * Your own ntfy server (-Server, e.g. on a homelab over Tailscale): with -Token for its
@@ -27,13 +29,20 @@ $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $dir  = if ($DataDir) { $DataDir.TrimEnd('\', '/') } else { $PSScriptRoot }
 $path = Join-Path $dir 'config.json'
+. (Join-Path $PSScriptRoot 'lib\config.ps1')
 
-# Your copy of config.json; the first time, the defaults shipped with claude-toast.
+# Plugin: your copy of config.json; the first time, the defaults shipped with claude-toast.
 if (-not (Test-Path -LiteralPath $path)) {
     $null = New-Item -ItemType Directory -Path $dir -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'config.json') -Destination $path
 }
-$config = [System.IO.File]::ReadAllText($path, $utf8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+# What applies now. A broken file stops here, before anything is written.
+$current = (Read-MergedConfig $path).ntfy
+# Where to write: by hand, git tracks config.json, so your own settings go to config.local.json.
+$localPath = Get-LocalConfigPath $path
+if (-not $DataDir -or (Test-Path -LiteralPath $localPath)) { $path = $localPath }
+$config = Read-ConfigFile $path
+if ($null -eq $config) { $config = [pscustomobject]@{} }
 
 function Set-Setting($object, [string]$name, $value) {
     if ($object.PSObject.Properties[$name]) { $object.$name = $value }
@@ -42,11 +51,11 @@ function Set-Setting($object, [string]$name, $value) {
 
 if (-not $config.PSObject.Properties['ntfy'] -or $null -eq $config.ntfy) { Set-Setting $config 'ntfy' ([pscustomobject]@{}) }
 $ntfy = $config.ntfy
-$oldServer = ([string]$ntfy.server).TrimEnd('/')
+$oldServer = ([string]$current.server).TrimEnd('/')
 if (-not $Server) { $Server = if ($oldServer) { $oldServer } else { 'https://ntfy.sh' } }
 $Server = $Server.TrimEnd('/')
 $serverChanged = $oldServer -and $oldServer -ne $Server
-if (-not $Topic) { $Topic = [string]$ntfy.topic }
+if (-not $Topic) { $Topic = [string]$current.topic }
 if (-not $Topic) {
     # Hard to guess: on ntfy.sh anyone who knows the topic can read it.
     $chars = 'abcdefghijklmnopqrstuvwxyz0123456789'
@@ -61,7 +70,7 @@ Set-Setting $ntfy 'topic' $Topic
 if ($Token) { Set-Setting $ntfy 'token' $Token }
 elseif ($serverChanged) { Set-Setting $ntfy 'token' '' }          # never send one server's token to another
 # Full text only on your own server: decided again whenever the server changes.
-if ($serverChanged -or -not $ntfy.PSObject.Properties['includeDetails']) { Set-Setting $ntfy 'includeDetails' $ownServer }
+if ($serverChanged -or $null -eq $current.includeDetails) { Set-Setting $ntfy 'includeDetails' $ownServer }
 [System.IO.File]::WriteAllText($path, ($config | ConvertTo-Json -Depth 10), $utf8)
 
 Write-Output "Phone notifications are on ($path)."

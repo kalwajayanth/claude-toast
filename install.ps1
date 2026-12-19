@@ -15,6 +15,7 @@ param([string]$SettingsPath)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\settings.ps1')
+. (Join-Path $PSScriptRoot 'lib\config.ps1')
 
 if (-not $SettingsPath) { $SettingsPath = Get-ClaudeSettingsPath }
 $notify = Join-Path $PSScriptRoot 'notify.ps1'
@@ -23,10 +24,10 @@ if (-not (Test-Path -LiteralPath $notify)) { throw "notify.ps1 not found next to
 $answer = Join-Path $PSScriptRoot 'answer.ps1'
 if (-not (Test-Path -LiteralPath $answer)) { throw "answer.ps1 not found next to install.ps1 ($answer)" }
 
-# How long the question hook may wait for a toast answer (config.json interactive.timeoutSeconds).
+# How long the question hook may wait for a toast answer (interactive.timeoutSeconds).
 $waitSeconds = 300
 try {
-    $cfg = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $cfg = Read-MergedConfig (Join-Path $PSScriptRoot 'config.json')
     if ($cfg.interactive -and $cfg.interactive.timeoutSeconds) { $waitSeconds = [int]$cfg.interactive.timeoutSeconds }
 } catch { }
 

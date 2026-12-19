@@ -15,7 +15,8 @@ $utf8    = New-Object System.Text.UTF8Encoding($false)
 $work    = Join-Path $env:TEMP 'claude-toast-phone-setup-test'
 $dataDir = Join-Path $work 'data'
 $fakeNtfy = Join-Path $work 'fake-ntfy.jsonl'
-$shipped = [System.IO.File]::ReadAllText((Join-Path $root 'config.json'), $utf8) | ConvertFrom-Json
+$shippedText = [System.IO.File]::ReadAllText((Join-Path $root 'config.json'), $utf8)
+$shipped = $shippedText | ConvertFrom-Json
 $failures = 0
 
 function Reset-Work {
@@ -26,6 +27,20 @@ function Invoke-Setup([string]$arguments) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $psExe
     $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$setup`" -DataDir `"$dataDir`" $arguments"
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_NTFY'] = $fakeNtfy
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $out = $proc.StandardOutput.ReadToEndAsync(); $err = $proc.StandardError.ReadToEndAsync()
+    if (-not $proc.WaitForExit(30000)) { $proc.Kill(); throw 'phone-setup.ps1 did not exit within 30 s' }
+    [pscustomobject]@{ Exit = $proc.ExitCode; Out = $out.Result; Err = $err.Result }
+}
+# By hand (no -DataDir): claude-toast in its own folder, like a git clone.
+$clone = Join-Path $work 'clone'
+function Invoke-CloneSetup([string]$arguments) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $psExe
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $clone 'phone-setup.ps1')`" $arguments"
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
     $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_NTFY'] = $fakeNtfy
@@ -125,6 +140,52 @@ try {
     if ($c.ntfy.includeDetails -ne $false) { $problems += 'includeDetails still on for public ntfy.sh' }
 } catch { $problems += $_.Exception.Message }
 Write-Result 'S7' 'switch to ntfy.sh drops the token and full text' $problems
+
+# S8: installed by hand -> settings go to config.local.json, the shipped config.json stays as it
+#     is (git tracks it), and the push uses the topic from config.local.json.
+Reset-Work
+$problems = @()
+$localPath = Join-Path $clone 'config.local.json'
+try {
+    $null = New-Item -ItemType Directory -Path $clone -Force
+    foreach ($f in 'phone-setup.ps1', 'notify.ps1', 'config.json') { Copy-Item -LiteralPath (Join-Path $root $f) -Destination $clone }
+    [System.IO.File]::WriteAllText((Join-Path $clone 'config.json'), $shippedText, $utf8)
+    Copy-Item -LiteralPath (Join-Path $root 'lib') -Destination $clone -Recurse
+    $r = Invoke-CloneSetup ''
+    if ($r.Exit -ne 0) { $problems += "exit $($r.Exit): $($r.Out) $($r.Err)" }
+    if ([System.IO.File]::ReadAllText((Join-Path $clone 'config.json'), $utf8) -cne $shippedText) { $problems += 'config.json was changed (git tracks it)' }
+    $local = [System.IO.File]::ReadAllText($localPath, $utf8) | ConvertFrom-Json
+    if ((@($local.PSObject.Properties.Name) -join ',') -ne 'ntfy') { $problems += "config.local.json should only hold ntfy, has: $($local.PSObject.Properties.Name -join ', ')" }
+    if ($local.ntfy.topic -notmatch '^claude-toast-[a-z0-9]{20}$') { $problems += "topic '$($local.ntfy.topic)'" }
+    $lines = @(if (Test-Path -LiteralPath $fakeNtfy) { [System.IO.File]::ReadAllLines($fakeNtfy, $utf8) | Where-Object { $_ } })
+    if ($lines.Count -ne 1) { $problems += "expected 1 test push, got $($lines.Count)" }
+    elseif (($lines[0] | ConvertFrom-Json).topic -ne $local.ntfy.topic) { $problems += 'the test push used another topic' }
+} catch { $problems += $_.Exception.Message }
+Write-Result 'S8' 'by hand: settings in config.local.json, config.json untouched' $problems
+
+# S9: again, with another setting of yours in config.local.json -> both are kept.
+$problems = @()
+try {
+    $local = [System.IO.File]::ReadAllText($localPath, $utf8) | ConvertFrom-Json
+    $before = $local.ntfy.topic
+    $local | Add-Member -NotePropertyName 'lockScreenSeconds' -NotePropertyValue 7
+    [System.IO.File]::WriteAllText($localPath, ($local | ConvertTo-Json -Depth 10), $utf8)
+    $null = Invoke-CloneSetup '-NoTestPush'
+    $local = [System.IO.File]::ReadAllText($localPath, $utf8) | ConvertFrom-Json
+    if ($local.ntfy.topic -ne $before) { $problems += 'topic changed' }
+    if ($local.lockScreenSeconds -ne 7) { $problems += 'your other setting was lost' }
+} catch { $problems += $_.Exception.Message }
+Write-Result 'S9' 'by hand, second run: topic and your other settings kept' $problems
+
+# S10: broken config.local.json -> setup stops and leaves the file alone.
+$problems = @()
+try {
+    [System.IO.File]::WriteAllText($localPath, '{ "ntfy": ', $utf8)
+    $r = Invoke-CloneSetup '-NoTestPush'
+    if ($r.Exit -eq 0) { $problems += 'exit 0 although config.local.json is broken' }
+    if ([System.IO.File]::ReadAllText($localPath, $utf8) -cne '{ "ntfy": ') { $problems += 'the broken file was overwritten' }
+} catch { $problems += $_.Exception.Message }
+Write-Result 'S10' 'by hand, broken config.local.json: setup stops, file left alone' $problems
 
 Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host ''

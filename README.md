@@ -215,6 +215,9 @@ config (with `skipWhenWatching` off); your `config.json` is not used.
 | `35` push queued over 60 min ago (laptop slept) | dropped |
 | `36` ntfy server unreachable | one error in `error.log`, no hang, no retry |
 | `37` toast dismissed, then you walk away | **no** phone push (handled at the laptop) |
+| `38` pushes turned off while one is queued | **no** phone push |
+| `39` / `40` `config.local.json` | merged over `config.json` / picked up while a watcher runs |
+| `41` broken `config.local.json` | logged; `config.json` still applies |
 
 Phone cases never reach the network: pushes are written to a file (`CLAUDE_TOAST_FAKE_NTFY`).
 
@@ -255,7 +258,10 @@ a `settings.json.claude-toast-backup-*` file over `settings.json`.
 ## Configuration — `config.json`
 
 Plugin: your copy in the data folder (see Install). Installed by hand: `config.json` next to the
-scripts. Changes apply right away, also to toasts already on screen: the hidden watchers notice
+scripts holds the defaults, and your own settings go in a `config.local.json` beside it. It is
+read on top of `config.json`, so it only needs what differs, for example
+`{ "lockScreenSeconds": 5 }`. Git ignores it, so private values (ntfy topic, token) can't be
+committed and updates don't clash with your changes. Changes apply right away, also to toasts already on screen: the hidden watchers notice
 an edited file within about 2 s. A half-saved file that isn't valid JSON yet keeps the previous
 settings (and is noted in `logs\error.log`).
 
@@ -326,8 +332,8 @@ can't be read, the push goes out.
    (Tailscale on). Running setup again keeps your server and token; switching servers drops the
    old token.
 
-Installed by hand, the settings land in `config.json` next to the scripts — don't commit your
-topic or token to a public repo.
+Installed by hand, setup saves this in `config.local.json`, which git ignores, so your topic and
+token stay out of the repo.
 
 **Settings** (in `"ntfy"`): `enabled`, `server`, `topic`, `token`; `delaySeconds` (30);
 `idleSeconds` (300); `skipWhenRemoteControl` (`true`); `includeDetails` (`false` on ntfy.sh, set
@@ -382,10 +388,12 @@ answer.ps1        claude-toast: link handler - records button clicks, focuses th
 install.ps1       merge hooks into ~/.claude/settings.json (backup, idempotent) + register links
 uninstall.ps1     remove only claude-toast's hooks and link handler
 lib/settings.ps1  shared settings.json read/merge/write + link registration helpers
+lib/config.ps1    reads config.json with config.local.json on top
 lib/phone.ps1     phone pushes: queue, "are you away?", Remote Control check, ntfy
 phone-setup.ps1   turn on phone pushes (topic, server, token) and send a test push
 commands/         the plugin's /phone-setup command
 config.json       interactive answering, sounds, de-dup window, debug, ntfy (defaults)
+config.local.json your own settings on top of config.json (optional, ignored by git)
 .claude-plugin/   plugin.json (the plugin) + marketplace.json (this repo as its marketplace)
 hooks/hooks.json  the plugin's hooks (same events as install.ps1, plus SessionStart setup)
 test/             payloads, sample transcripts, test.ps1, test-plugin.ps1, test-phone-setup.ps1
