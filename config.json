@@ -12,14 +12,5 @@
     "question": "ms-winsoundevent:Notification.Reminder",
     "permission": "ms-winsoundevent:Notification.Default",
     "ready": "ms-winsoundevent:Notification.IM"
-  },
-  "ntfy": {
-    "enabled": false,
-    "server": "https://ntfy.sh",
-    "topic": "",
-    "token": "",
-    "delaySeconds": 30,
-    "idleSeconds": 300,
-    "skipWhenRemoteControl": true
   }
 }

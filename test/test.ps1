@@ -43,31 +43,18 @@ $configs = @{
     lockfast    = '{ "lockScreenSeconds": 2, "interactive": { "enabled": false, "skipWhenWatching": false } }'
     watchclear  = '{ "interactive": { "enabled": false, "skipWhenWatching": true } }'
     live        = '{ "interactive": { "enabled": false, "skipWhenWatching": false } }'   # case 25 rewrites it
-    # Phone pushes: written to $fakeNtfy instead of the network (see Start-Notify).
-    phone       = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1 } }'
-    phoneslow   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 3 } }'
-    phonedetails = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1, "includeDetails": true } }'
-    phonerc     = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1, "skipWhenRemoteControl": false } }'
-    phonewait   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 10 } }'
-    phonelive   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 3 } }'   # case 38 rewrites it
-    phoneoff    = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": false, "topic": "test", "delaySeconds": 3 } }'
     # Your own settings on top ("<name>.local.json" next to "<name>.json", like config.local.json).
-    phoneoverlay = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": false, "topic": "test", "delaySeconds": 1 } }'
-    'phoneoverlay.local' = '{ "ntfy": { "enabled": true } }'
-    phonelocal  = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 3 } }'      # case 40 adds phonelocal.local.json
-    phonebroken = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1 } }'
-    'phonebroken.local' = '{ "ntfy": '
-    phonedown   = '{ "interactive": { "enabled": false, "skipWhenWatching": false }, "ntfy": { "enabled": true, "topic": "test", "delaySeconds": 1, "server": "http://127.0.0.1:9" } }'
+    localbase   = '{ "interactive": { "enabled": false, "skipWhenWatching": false } }'
+    'localbase.local' = '{ "interactive": { "skipWhenWatching": true } }'
+    locallive   = '{ "interactive": { "enabled": false, "skipWhenWatching": false } }'   # case 27 adds locallive.local.json
+    localbroken = '{ "interactive": { "enabled": false, "skipWhenWatching": false } }'
+    'localbroken.local' = '{ "interactive": '
 }
 Remove-Item -Path (Join-Path $cfgDir '*.local.json') -Force -ErrorAction SilentlyContinue      # from an earlier run
 foreach ($k in $configs.Keys) { [System.IO.File]::WriteAllText((Join-Path $cfgDir "$k.json"), $configs[$k], $utf8) }
 # Files that make notify.ps1 believe the screen is locked / you are looking at the chat (tests only).
 $fakeLock  = Join-Path $cfgDir 'fake-lock'
 $fakeWatch = Join-Path $cfgDir 'fake-watch'
-$fakeNtfy  = Join-Path $cfgDir 'fake-ntfy.jsonl'     # phone pushes land here, one JSON per line
-$fakeIdle  = Join-Path $cfgDir 'fake-idle'           # seconds since your last mouse/keyboard input
-$fakeClock = Join-Path $cfgDir 'fake-clock'          # seconds the phone watcher's clock jumps ahead (laptop slept)
-$fakeSessions = Join-Path $cfgDir 'sessions'         # stands in for ~\.claude\sessions (Remote Control status)
 Remove-Item $fakeLock, $fakeWatch -Force -ErrorAction SilentlyContinue
 
 # Multi-select buttons are checkboxes: "☐ 1" / "☑ 1" (written as char codes: this file has no BOM).
@@ -145,61 +132,16 @@ $cases = @(
        What = 'config.json changes while the hidden watcher runs -> it uses the new settings without a restart'
        FreshLockWatch = $true; Clicks = @('settle', 'watchonly', 'still 3', 'setconfig live watchclear', 'gone 5', 'wait 1')
        ExpectLog = '(?s)\] SHOWN \|.*CONFIG \| config.json changed - settings reloaded.*CLEARED \| you switched to this chat - 1 toast\(s\) removed' }
-    # Phone pushes: only when you're away, after delaySeconds (1 s here, 3 s for "phoneslow").
-    @{ Id = '26'; File = '08-stop.json'; Event = 'stop'; Config = 'phone';        Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'Claude finishes while the screen is locked -> one short phone push'
-       Clicks = @('pushes 1 Claude_finished', 'pushlacks TokenVerifier') }
-    @{ Id = '27'; File = '08-stop.json'; Event = 'stop'; Config = 'phone';        Expect = 'SHOWN'
-       What = 'Claude finishes while you use the laptop -> no phone push'
-       Clicks = @('nopush 4') }
-    @{ Id = '28'; File = '08-stop.json'; Event = 'stop'; Config = 'phone';        Expect = 'SHOWN'
-       What = 'no mouse/keyboard input for 400 s (walked away without locking) -> phone push'
-       Clicks = @('idle 400', 'pushes 1') }
-    @{ Id = '29'; File = '08-stop.json'; Event = 'stop'; Config = 'phone';        Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'Remote Control is on for that chat -> no phone push (the Claude app has it)'
-       Clicks = @('rcsession test-session-b on', 'nopush 4'); ExpectLog = 'PHONE \| skipped - Remote Control is on' }
-    @{ Id = '29b'; File = '08-stop.json'; Event = 'stop'; Config = 'phonerc';     Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'Remote Control is on, skipWhenRemoteControl turned off -> phone push anyway'
-       Clicks = @('rcsession test-session-b on', 'pushes 1') }
-    @{ Id = '30'; File = '08-stop.json'; Event = 'stop'; Config = 'phone';        Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'Remote Control file left by a Claude that has exited -> ignored, phone push'
-       Clicks = @('rcsession test-session-b stale', 'pushes 1') }
-    @{ Id = '31'; File = '08-stop.json'; Event = 'stop'; Config = 'phone';        Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'two chats need you while locked -> two separate pushes, one per chat'
-       Clicks = @('hook 05-permission-prompt.json notification', 'pushes 2 my-api', 'pushhas Refactor_auth') }
-    @{ Id = '32'; File = '08-stop.json'; Event = 'stop'; Config = 'phoneslow';    Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'you reply in that chat within delaySeconds -> no phone push'
-       Clicks = @('queued', 'hook 09-prompt-submit.json prompt', 'nopush 5') }
-    @{ Id = '33'; File = '08-stop.json'; Event = 'stop'; Config = 'phoneslow';    Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'you unlock within delaySeconds, lock again later -> no phone push (you came back)'
-       Clicks = @('queued', 'wait 1', 'unlockonly', 'wait 4', 'lockonly', 'nopush 4'); ExpectLog = 'PHONE \| dropped - you came back' }
-    @{ Id = '34'; File = '08-stop.json'; Event = 'stop'; Config = 'phonedetails'; Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'includeDetails (own server) -> the push has the start of the reply'
-       Clicks = @('pushes 1 TokenVerifier') }
-    @{ Id = '35'; File = '08-stop.json'; Event = 'stop'; Config = 'phoneslow';    Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'entry older than 60 min (laptop slept) -> dropped, no push'
-       Clicks = @('agequeue 61', 'nopush 5'); ExpectLog = 'PHONE \| dropped - nobody away within 60 min' }
-    @{ Id = '35b'; File = '08-stop.json'; Event = 'stop'; Config = 'phonewait';   Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'laptop sleeps with a push queued (clock jumps 10 min) -> dropped on wake, no push'
-       Clicks = @('queued', 'watcherup', 'clockjump 600', 'nopush 5'); ExpectLog = 'PHONE \| dropped - laptop slept' }
-    @{ Id = '36'; File = '08-stop.json'; Event = 'stop'; Config = 'phonedown';    Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'ntfy server unreachable -> one error, no hang, no retry'
-       NoFakeNtfy = $true; Clicks = @('wait 6'); AllowError = 'ntfy failed'; ExpectLog = 'PHONE \| send failed \|' }
-    @{ Id = '37'; File = '08-stop.json'; Event = 'stop'; Config = 'phoneslow';    Expect = 'SHOWN'
-       What = 'toast dismissed at the laptop, then you walk away -> no phone push'
-       Clicks = @('queued', 'dismiss', 'idle 400', 'nopush 6'); ExpectLog = 'PHONE \| dropped - handled at the laptop' }
-    @{ Id = '38'; File = '08-stop.json'; Event = 'stop'; Config = 'phonelive';    Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'phone pushes turned off while one is queued -> not sent'
-       Clicks = @('queued', 'setconfig phonelive phoneoff', 'nopush 6'); ExpectLog = 'PHONE \| dropped - phone notifications are off' }
-    @{ Id = '39'; File = '08-stop.json'; Event = 'stop'; Config = 'phoneoverlay'; Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'config.local.json turns pushes on, the topic comes from config.json -> push (settings are merged)'
-       Clicks = @('pushes 1 "topic":"test"') }
-    @{ Id = '40'; File = '08-stop.json'; Event = 'stop'; Config = 'phonelocal';   Expect = 'SHOWN'; LockedAtStart = $true
-       What = 'config.local.json appears while the watcher runs -> its settings apply without a restart'
-       Clicks = @('queued', 'setconfig phonelocal.local phoneoff', 'nopush 6'); ExpectLog = 'PHONE \| dropped - phone notifications are off' }
-    @{ Id = '41'; File = '08-stop.json'; Event = 'stop'; Config = 'phonebroken';  Expect = 'SHOWN'; LockedAtStart = $true
+    @{ Id = '26'; File = '08-stop.json';                 Event = 'stop';         Config = 'localbase';   Expect = 'SKIPPED'
+       What = 'config.local.json turns skipWhenWatching on over config.json -> you look at the chat, no toast (settings merged)'
+       WatchingAtStart = $true }
+    @{ Id = '27'; File = '08-stop.json';                 Event = 'stop';         Config = 'locallive';   Expect = 'SHOWN'
+       What = 'config.local.json appears while the hidden watcher runs -> its settings apply without a restart'
+       FreshLockWatch = $true; Clicks = @('settle', 'watchonly', 'still 3', 'setconfig locallive.local watchclear', 'gone 5', 'wait 1')
+       ExpectLog = '(?s)\] SHOWN \|.*CONFIG \| config.json changed - settings reloaded.*CLEARED \| you switched to this chat - 1 toast\(s\) removed' }
+    @{ Id = '28'; File = '08-stop.json';                 Event = 'stop';         Config = 'localbroken'; Expect = 'SHOWN'
        What = 'broken config.local.json -> logged, config.json still applies'
-       Clicks = @('pushes 1'); AllowError = 'phonebroken\.local\.json ignored'; ExpectError = $true }
+       AllowError = 'localbroken\.local\.json ignored'; ExpectError = $true }
 )
 if ($Only) { $cases = @($cases | Where-Object { $_.Id -like "$Only*" }) }
 
@@ -228,10 +170,6 @@ function Start-Notify([string]$event, [byte[]]$stdin, [string]$configName, [stri
     $psi.EnvironmentVariables['CLAUDE_TOAST_CONFIG'] = (Join-Path $cfgDir "$configName.json")
     $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_LOCK'] = $fakeLock
     $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_WATCH'] = $fakeWatch
-    $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_IDLE'] = $fakeIdle
-    $psi.EnvironmentVariables['CLAUDE_TOAST_SESSIONS_DIR'] = $fakeSessions
-    $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_CLOCK'] = $fakeClock
-    if (-not $script:NoFakeNtfy) { $psi.EnvironmentVariables['CLAUDE_TOAST_FAKE_NTFY'] = $fakeNtfy }
     $proc = [System.Diagnostics.Process]::Start($psi)
     $proc.StandardInput.BaseStream.Write($stdin, 0, $stdin.Length)
     $proc.StandardInput.Close()
@@ -261,75 +199,6 @@ function Send-Click([string]$sessionId, [string]$spec) {
         return
     }
     if ($action -eq 'lockonly') { [System.IO.File]::WriteAllText($fakeLock, 'x'); return }
-    if ($action -eq 'pushes') {
-        # Exactly $q phone pushes (in $fakeNtfy), optionally matching a regex ("_" = space).
-        $want = [int]$q
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($sw.Elapsed.TotalSeconds -lt 8 -and @(Get-PushLines).Count -lt $want) { Start-Sleep -Milliseconds 100 }
-        Start-Sleep -Milliseconds 1000          # and no more after that
-        $lines = @(Get-PushLines)
-        if ($lines.Count -ne $want) { throw "expected $want phone push(es), got $($lines.Count)" }
-        if ($o -and ($lines -join "`n") -notmatch $o.Replace('_', ' ')) { throw "phone push does not match '$($o.Replace('_', ' '))': $($lines -join ' / ')" }
-        return
-    }
-    if ($action -eq 'nopush') {
-        Start-Sleep -Milliseconds ([int]([double]$q * 1000))
-        $lines = @(Get-PushLines)
-        if ($lines.Count) { throw "expected no phone push, got: $($lines -join ' / ')" }
-        return
-    }
-    if ($action -eq 'pushlacks') { if ((@(Get-PushLines) -join "`n") -match $q.Replace('_', ' ')) { throw "phone push should not contain '$q'" }; return }
-    if ($action -eq 'pushhas')   { if ((@(Get-PushLines) -join "`n") -notmatch $q.Replace('_', ' ')) { throw "phone push should contain '$q'" }; return }
-    if ($action -eq 'idle')      { [System.IO.File]::WriteAllText($fakeIdle, $q); return }
-    if ($action -eq 'unlockonly') { Remove-Item -LiteralPath $fakeLock -Force -ErrorAction SilentlyContinue; return }
-    if ($action -eq 'dismiss')   { Clear-TestToasts $sessionId; return }
-    if ($action -eq 'hook') {
-        # Another hook at the same time ("hook <payload> <event>"), e.g. a second chat.
-        $text = [System.IO.File]::ReadAllText((Join-Path $testDir "payloads\$q"), $utf8)
-        $other = Start-Notify $o ($utf8.GetBytes($text.Replace('__TEST_DIR__', $testDirForJson))) $case.Config
-        if (-not $other.Proc.WaitForExit(15000)) { $other.Proc.Kill(); throw "hook $q did not exit" }
-        $script:ExtraSessions += ($text | ConvertFrom-Json).session_id
-        return
-    }
-    if ($action -eq 'watcherup') {
-        # The phone watcher is running and has done at least one round.
-        $m = $null
-        for ($i = 0; $i -lt 100 -and -not [System.Threading.Mutex]::TryOpenExisting('Local\claude-toast-phonewatch-test', [ref]$m); $i++) { Start-Sleep -Milliseconds 100 }
-        if (-not $m) { throw 'phone watcher never started' }
-        $m.Dispose(); Start-Sleep -Milliseconds 1500
-        return
-    }
-    if ($action -eq 'clockjump') { [System.IO.File]::WriteAllText($fakeClock, $q); return }
-    if ($action -eq 'rcsession') {
-        # Claude Code's status file for session $q: Remote Control on / off, or left by a Claude
-        # that has exited (stale: same PID, other start time).
-        $me = Get-Process -Id $PID
-        $bridge = if ($o -eq 'off') { $null } else { 'session_test' }
-        $start = if ($o -eq 'stale') { '1' } else { [string]$me.StartTime.ToFileTimeUtc() }
-        $status = [ordered]@{ pid = $PID; sessionId = $q; procStart = $start; bridgeSessionId = $bridge }
-        [System.IO.File]::WriteAllText((Join-Path $fakeSessions "$PID.json"), ($status | ConvertTo-Json -Compress), $utf8)
-        return
-    }
-    if ($action -eq 'queued') {
-        # Wait until the hook has shown its toast and queued the phone push.
-        $glob = Join-Path $stateDir "phone\$sessionId.*.json"
-        for ($i = 0; $i -lt 80 -and -not (Test-Path -Path $glob); $i++) { Start-Sleep -Milliseconds 100 }
-        if (-not (Test-Path -Path $glob)) { throw 'no queued phone push' }
-        return
-    }
-    if ($action -eq 'agequeue') {
-        # The chat's queued phone push was made $q minutes ago (e.g. the laptop slept).
-        $glob = Join-Path $stateDir "phone\$sessionId.*.json"
-        for ($i = 0; $i -lt 50 -and -not (Test-Path -Path $glob); $i++) { Start-Sleep -Milliseconds 100 }
-        $files = @(Get-ChildItem -Path $glob -ErrorAction SilentlyContinue)
-        if (-not $files.Count) { throw 'no queued phone push' }
-        foreach ($f in $files) {
-            $entry = [System.IO.File]::ReadAllText($f.FullName, $utf8) | ConvertFrom-Json
-            $entry.createdAt = [DateTime]::UtcNow.AddMinutes(-[double]$q).ToString('o')
-            [System.IO.File]::WriteAllText($f.FullName, ($entry | ConvertTo-Json -Depth 5 -Compress), $utf8)
-        }
-        return
-    }
     if ($action -eq 'wait') { Start-Sleep -Milliseconds ([int]([double]$q * 1000)); return }
     if ($action -eq 'watchonly') { [System.IO.File]::WriteAllText($fakeWatch, 'x'); return }      # you switch to the chat
     if ($action -eq 'setconfig') {
@@ -412,10 +281,6 @@ function Send-Click([string]$sessionId, [string]$spec) {
     } while ($pending -gt 0 -and (Get-Date) -lt $deadline)
 }
 
-function Get-PushLines {
-    if (-not (Test-Path -LiteralPath $fakeNtfy)) { return @() }
-    return @([System.IO.File]::ReadAllLines($fakeNtfy, $utf8) | Where-Object { $_ })
-}
 
 function Clear-TestToasts([string]$sessionId) {
     try {
@@ -437,20 +302,6 @@ foreach ($case in $cases) {
     $activityStart = Get-FileLength $activity
     $errorStart    = Get-FileLength $errorLog
     $script:ReshowMs = -1
-    $script:NoFakeNtfy = [bool]$case.NoFakeNtfy
-    $script:ExtraSessions = @()
-    Remove-Item -LiteralPath $fakeNtfy, $fakeIdle, $fakeClock -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $fakeSessions) { Remove-Item -LiteralPath $fakeSessions -Recurse -Force }
-    $null = New-Item -ItemType Directory -Path $fakeSessions -Force
-    if ($case.Config -like 'phone*') {
-        # Phone cases: drop queued test pushes, then let the previous phone watcher quit.
-        Get-ChildItem -LiteralPath (Join-Path $stateDir 'phone') -Filter 'test-*' -ErrorAction SilentlyContinue | Remove-Item -Force
-        $m = $null; $free = 0
-        for ($i = 0; $i -lt 200 -and $free -lt 25; $i++) {
-            if ([System.Threading.Mutex]::TryOpenExisting('Local\claude-toast-phonewatch-test', [ref]$m)) { $m.Dispose(); $free = 0 } else { $free++ }
-            Start-Sleep -Milliseconds 100
-        }
-    }
     if ($case.FreshLockWatch) {
         # One lock watcher at a time: let the previous case's watcher (its own config) quit first.
         # One may still be starting up (a toast re-shown at the end of the last case), so wait
@@ -462,6 +313,7 @@ foreach ($case in $cases) {
         }
     }
     if ($case.LockedAtStart) { [System.IO.File]::WriteAllText($fakeLock, 'x') }
+    if ($case.WatchingAtStart) { [System.IO.File]::WriteAllText($fakeWatch, 'x') }
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $run   = Start-Notify $case.Event $bytes $case.Config
     $script:CurrentRun = $run
@@ -553,29 +405,8 @@ foreach ($case in $cases) {
     if ($DelaySeconds -gt 0) { Start-Sleep -Milliseconds ([int]($DelaySeconds * 1000)) }
     # Toasts stay until clicked; clear this case's so the next one can pop up (13's are left for 14 to clear).
     if ($session -and $case.Id -ne '13') { Clear-TestToasts $session }
-    foreach ($s in @($script:ExtraSessions)) { Clear-TestToasts $s }
-    Remove-Item -LiteralPath $fakeIdle -Force -ErrorAction SilentlyContinue
 }
 
-# Test push (phone-setup.ps1 sends it): one push right away, no rules.
-if (-not $Only -or 'phonetest' -like "$Only*") {
-    $script:NoFakeNtfy = $false
-    Remove-Item -LiteralPath $fakeNtfy -Force -ErrorAction SilentlyContinue
-    $errorStart = Get-FileLength $errorLog
-    $run = Start-Notify 'phonetest' ([byte[]]@()) 'phone'
-    $null = $run.Proc.WaitForExit(15000)
-    $lines = @(Get-PushLines)
-    $errors = Get-NewText $errorLog $errorStart
-    $problems = @()
-    if ($lines.Count -ne 1) { $problems += "expected 1 phone push, got $($lines.Count)" }
-    elseif ($lines[0] -notmatch '"title":"claude-toast"') { $problems += "unexpected push: $($lines[0])" }
-    if ($errors) { $problems += "error.log: $errors" }
-    $mark = if ($problems.Count) { 'FAIL' } else { 'ok  ' }
-    Write-Host ('[{0}] phonetest  test push from phone-setup' -f $mark) -ForegroundColor $(if ($problems.Count) { 'Red' } else { 'Green' })
-    foreach ($p in $problems) { Write-Host "       !! $p" -ForegroundColor Red }
-    if ($problems.Count) { $failures++ }
-    Write-Host ''
-}
 
 # Leave no test toasts behind: an unlock watcher may show one again after its case was cleaned up.
 for ($i = 0; $i -lt 40; $i++) {

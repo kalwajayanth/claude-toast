@@ -333,7 +333,7 @@ function New-Block([string]$heading, [string[]]$lines, [string]$caption) {
     [pscustomobject]@{ Heading = $heading; Lines = @($lines | Where-Object { $_ }); Caption = $caption }
 }
 
-# Flat text version of the blocks, for the activity log and the phone push.
+# Flat text version of the blocks, for the activity log.
 function Get-BlockText($blocks, [string]$lineSep, [string]$blockSep) {
     $parts = foreach ($block in @($blocks)) {
         if ($null -eq $block) { continue }
@@ -727,9 +727,6 @@ function Stop-ToastWait($ctx, [string]$outcome, [string]$detail) {
     if ($outcome -ne 'timeout') { Set-QuestionMarker $ctx.SafeId }
     else { Remove-Item -LiteralPath (Get-MarkerPath $ctx.SafeId) -Force -ErrorAction SilentlyContinue }
     Write-ActivityLog ('RESULT | {0} | {1}' -f $outcome, $detail)
-    # Phone: answered here = nothing to push; timed out = Claude still waits in the terminal.
-    if ($outcome -in @('answered', 'allowed', 'denied', 'terminal')) { Clear-PhonePush $ctx.SafeId }
-    elseif ($outcome -eq 'timeout') { Set-PhonePushTimedOut $ctx.SafeId }
     if ($outcome -eq 'locked' -and $ctx.AwayToast) {
         try { Start-UnlockWatch $ctx } catch { Write-ErrorLog ('unlock watcher failed: ' + (Format-ErrorRecord $_)) }
     }
@@ -915,7 +912,6 @@ function Clear-WatchedToasts {
         $mine = @($toasts | Where-Object { $_.Group -eq $group })
         foreach ($toast in $mine) { $history.Remove($toast.Tag, $group, $script:AppId) }
         Write-ActivityLog ('CLEARED | you switched to this chat - {0} toast(s) removed | {1}' -f $mine.Count, $chatName)
-        Clear-PhonePush $group.Substring(3)
     }
 }
 
@@ -986,7 +982,7 @@ function Test-QuestionsFitButtons($questions) {
     return $true
 }
 
-# All questions as text blocks - for the phone push and the notify-only fallback toast.
+# All questions as text blocks - for the notify-only fallback toast.
 function Get-QuestionSummary($questions) {
     $blocks = for ($i = 0; $i -lt $questions.Count; $i++) {
         $q = $questions[$i]
@@ -1081,7 +1077,6 @@ function Wait-ForToastAnswers($payload, $questions, [string]$chatName, $summary)
             # Runs inside Wait-NextClick; PowerShell's dynamic scoping sees this loop's current variables.
             $ctx.Reshow = { Show-QuestionToast $ctx $questions $qi $selected $false '' }
             if ($qi -eq 0) {
-                Add-PhonePush $ctx 'question' $summary.Body $summary.Blocks ''
                 Update-WaitTerminal $ctx
             }
             $answered = $false
@@ -1153,7 +1148,6 @@ function Invoke-QuestionEvent($payload) {
     $attribution = Format-OneLine ([string]$questions[0].header)
     if ($questions.Count -gt 1) { $attribution = ('{0} questions' -f $questions.Count) }
     Show-InfoToast $ctx $summary.Body $summary.Blocks $attribution 'question' 'question'
-    Add-PhonePush $ctx 'question' $summary.Body $summary.Blocks ''
 }
 
 # ------------------------------------------------------------------ permissions (PermissionRequest)
@@ -1204,7 +1198,6 @@ function Invoke-PermissionEvent($payload) {
         $ctx.Shown.Add($tag)
         $ctx.Reshow = { Show-ActionToast $ctx $what.Verb $blocks "Permission needed - $tool" $buttons 'permission' $tag $false $null '' (Get-ActionUri 'terminal' $ctx 0 -1) }
         $ctx.AwayToast = @{ Body = $what.Verb; Blocks = $blocks; Attribution = "Permission needed while you were away - answer in the terminal"; Kind = 'permission' }
-        Add-PhonePush $ctx 'permission' $what.Verb $blocks $tool
         Update-WaitTerminal $ctx
 
         while ($true) {
@@ -1260,7 +1253,6 @@ function Invoke-NotificationEvent($payload) {
     $attribution = if ($type -eq 'permission_prompt') { 'Permission needed - answer in the terminal' } else { 'Claude Code' }
     $ctx = New-ToastContext $payload $chatName
     Show-InfoToast $ctx (Limit-Text $message 160) @() $attribution 'permission' 'notice'
-    Add-PhonePush $ctx 'permission' (Limit-Text $message 160) @() ''
 }
 
 # Stop: Claude finished its reply. One toast per reply (it replaces the previous one of this chat).
@@ -1273,7 +1265,6 @@ function Invoke-StopEvent($payload) {
     $ctx = New-ToastContext $payload $chatName
     Remove-Toast 'away' $ctx.Group      # the prompt from while you were away has been answered by now
     Show-InfoToast $ctx 'Claude finished - response ready' $blocks 'Response ready' 'ready' 'ready'
-    Add-PhonePush $ctx 'ready' 'Claude finished - response ready' $blocks ''
 }
 
 # UserPromptSubmit: you replied in this chat, so its toasts are out of date.
@@ -1282,7 +1273,6 @@ function Invoke-PromptEvent($payload) {
     # Stops waiting unlock watchers (one file per toast).
     Get-ChildItem -LiteralPath $script:StateDir -Filter ($safe + '.away*.json') -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     $removed = Remove-SessionToasts (Get-SessionGroup $safe)
-    Clear-PhonePush $safe
     Write-ActivityLog ('CLEARED | {0} toast(s) of this chat removed (you replied)' -f $removed)
 }
 
@@ -1319,9 +1309,6 @@ function Invoke-SetupEvent {
     }
 }
 
-# Phone pushes. A missing or broken file must not break the hook contract: log it, carry on.
-try { . (Join-Path $script:Root 'lib\phone.ps1') } catch { Write-ErrorLog ('lib\phone.ps1 not loaded: ' + (Format-ErrorRecord $_)) }
-
 function Invoke-Main {
     $script:Config = Read-Config
     Set-DebugOn
@@ -1330,8 +1317,6 @@ function Invoke-Main {
     if ($script:PluginMode -and (Test-Path -LiteralPath (Get-ManualInstallMarker))) { return }
     if ($Event -eq 'unlock') { Invoke-UnlockWatch $Session $Tag; return }
     if ($Event -eq 'lockwatch') { Invoke-LockWatch; return }
-    if ($Event -eq 'phonetest') { Invoke-PhoneTest; return }
-    if ($Event -eq 'phonewatch') { Invoke-PhoneWatch; return }
 
     $payload = Read-Payload
     if ($null -eq $payload) { Write-ErrorLog 'no JSON payload on stdin'; return }

@@ -13,7 +13,7 @@ function Read-ConfigFile([string]$path) {
     } catch { throw ('{0} ignored: {1}' -f (Split-Path -Leaf $path), $_.Exception.Message) }
 }
 
-# $over on top of $base, block by block ("ntfy": { "enabled": true } keeps the other ntfy settings).
+# $over on top of $base, block by block ("interactive": { "enabled": false } keeps the other interactive settings).
 function Merge-Config($base, $over) {
     if ($over -isnot [System.Management.Automation.PSCustomObject]) { return $base }
     if ($base -isnot [System.Management.Automation.PSCustomObject]) { return $over }
