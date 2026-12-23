@@ -295,6 +295,13 @@ optimization). See [mobile push notifications](https://code.claude.com/docs/en/r
   Terminal: Claude Code sends desktop notifications only to iTerm2, Ghostty and Kitty, and
   Windows Terminal 1.25 doesn't show them. On Windows, claude-toast is that part.
 
+**Why not ntfy?** Version 1.4 sent its own phone pushes through [ntfy](https://ntfy.sh), either the
+public ntfy.sh or your own ntfy server (for example a homelab reached over Tailscale). Version
+2.0.0 removed that in favour of Remote Control, which needs no extra app, server, topic or
+token, goes through your Claude account instead of a topic anyone could subscribe to, and lets
+you answer the prompt on the phone rather than only see it. Coming from 1.4: delete the `ntfy`
+block from your `config.local.json` and unsubscribe in the ntfy app (or uninstall it).
+
 ## Troubleshooting
 
 **No toasts at all**
