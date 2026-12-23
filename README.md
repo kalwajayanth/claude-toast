@@ -283,6 +283,18 @@ when actions required** and, if you like, **Push when Claude decides**; then sig
 app with the same account and allow its notifications (on Android, exempt it from battery
 optimization). See [mobile push notifications](https://code.claude.com/docs/en/remote-control.md#mobile-push-notifications).
 
+* **When pushes come:** when you're away from the computer, locked or not (tested with the
+  screen locked, and unlocked after 2 minutes without input). None while you're typing at the
+  computer or have the Claude app open.
+* **Permission prompts arrive late by `interactive.timeoutSeconds`** (or `lockedTimeoutSeconds`
+  while locked): claude-toast holds the request that long, waiting for a click on its toast, and
+  Claude Code sends the push only after that. For faster pushes, shorten both in
+  `config.local.json`, for example `{ "interactive": { "timeoutSeconds": 10, "lockedTimeoutSeconds": 10 } }`;
+  you then have 10 s to click the toast before the prompt moves to the terminal and your phone.
+* **Local notifications** in `/config` (`preferredNotifChannel`) does nothing in Windows
+  Terminal: Claude Code sends desktop notifications only to iTerm2, Ghostty and Kitty, and
+  Windows Terminal 1.25 doesn't show them. On Windows, claude-toast is that part.
+
 ## Troubleshooting
 
 **No toasts at all**
